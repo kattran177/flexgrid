@@ -52,4 +52,4 @@ flexgrid/
 ## Ways of working and AI use
 
 - Work on branches and open a pull request so the other member can review changes before merging to `main`.
-- AI tools may only be used to assist with debugging, explanation, formatting, and feedback
+- AI tools may be used to assist with debugging, explanation, formatting, and feedback.
