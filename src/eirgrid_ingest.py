@@ -40,6 +40,7 @@ import argparse
 import csv
 import gzip
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -58,16 +59,22 @@ AREAS = ["wind", "solar", "demand", "interconnection", "co2", "frequency", "snsp
 # time) are archived but left out of the wide table because they don't suit this project.
 WIDE_AREAS = ["wind", "solar", "demand", "interconnection", "co2", "snsp"]
 
-# The API's "t" values look like "2026-02-03T13:30:00" with no timezone marker.
-# TODO: verify against the official dashboard, then set to "UTC" or "Europe/Dublin".
-# Only `build` uses this; the archive keeps the times exactly as the API gave them.
-SOURCE_TZ = "UTC"
+# The API returns naive timestamps (for example "2026-10-25T13:30:00"). Checking the
+# 25/10/2026 Irish clock change shows both solar and demand shift back by one hour, so
+# the values are in Europe/Dublin local time (IST before the change, GMT after). During
+# the autumn fallback, 01:00 to 01:45 repeats and the naive timestamp key keeps only the
+# latest copy. Spot-check a few timestamps against the official dashboard.
+SOURCE_TZ = "Europe/Dublin"
 LOCAL_TZ = "Europe/Dublin"
 
-RAW_DIR = Path("data/raw/eirgrid")
-OUT_DIR = Path("data/processed")
+SCRIPT_DIR = Path(__file__).resolve().parent
+RAW_DIR = SCRIPT_DIR / "data" / "raw" / "eirgrid"
+OUT_DIR = SCRIPT_DIR / "data" / "processed"
 
-USER_AGENT = "cleanergrid-student-project/0.1 (add your email here)"
+USER_AGENT = os.environ.get(
+    "EIRGRID_USER_AGENT",
+    "cleanergrid-student-project/0.2 (set EIRGRID_USER_AGENT to include contact email)",
+)
 REQUEST_PAUSE_S = 1.0  # be polite to a free, third-party service
 
 ARCHIVE_COLUMNS = ["t_raw", "series", "actual", "forecast", "value", "retrieved_at", "source_generated_at"]
@@ -202,22 +209,37 @@ def _parse_t(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None)
 
 
+def _primary_field(area: str) -> str:
+    return "actual" if area in ("wind", "solar") else "value"
+
+
 def cmd_report(_: argparse.Namespace) -> int:
-    print(f"{'area':<16}{'series':<10}{'rows':>8}  {'first':<20}{'last':<20}{'missing %':>10}  {'longest gap':>12}")
+    print(
+        f"{'area':<16}{'series':<18}{'rows':>7}  {'first':<20}{'last':<20}"
+        f"{'missing %':>10}  {'blank %':>8}  {'longest gap':>12}"
+    )
     any_data = False
     for area in AREAS:
         rows = load_archive_rows(area)
         if not rows:
             continue
         any_data = True
-        by_series: dict[str, list[datetime]] = {}
-        for (series, t_raw) in rows:
-            by_series.setdefault(series, []).append(_parse_t(t_raw))
-        for series, times in sorted(by_series.items()):
-            times.sort()
+        field = _primary_field(area)
+        by_series: dict[str, list[tuple[datetime, bool]]] = {}
+        for (series, t_raw), row in rows.items():
+            is_blank = (row.get(field) or "").strip() == ""
+            by_series.setdefault(series, []).append((_parse_t(t_raw), is_blank))
+        for series, entries in sorted(by_series.items()):
+            entries.sort(key=lambda item: item[0])
+            times = [t for t, _ in entries]
+            blanks = sum(1 for _, b in entries if b)
+            blank_pct = 100.0 * blanks / max(len(entries), 1)
             first, last = str(times[0])[:19], str(times[-1])[:19]
             if area == "generation":  # snapshots stamped with collection time; no regular cadence
-                print(f"{area:<16}{series:<10}{len(times):>8}  {first:<20}{last:<20}{'n/a':>10}  {'n/a':>12}")
+                print(
+                    f"{area:<16}{series:<18}{len(times):>7}  {first:<20}{last:<20}"
+                    f"{'n/a':>10}  {blank_pct:>7.1f}%  {'n/a':>12}"
+                )
                 continue
             steps = [b - a for a, b in zip(times, times[1:])]
             if steps:
@@ -227,18 +249,21 @@ def cmd_report(_: argparse.Namespace) -> int:
                 longest = max(steps)
             else:
                 missing_pct, longest = 0.0, 0
-            print(f"{area:<16}{series:<10}{len(times):>8}  {first:<20}{last:<20}{missing_pct:>9.1f}%  {str(longest):>12}")
+            print(
+                f"{area:<16}{series:<18}{len(times):>7}  {first:<20}{last:<20}"
+                f"{missing_pct:>9.1f}%  {blank_pct:>7.1f}%  {str(longest):>12}"
+            )
     if not any_data:
         print("Nothing archived yet. Run `fetch` first.")
         return 1
 
     print(
-        "\nBefore you rely on this data:\n"
-        "  [ ] Confirm SOURCE_TZ by comparing a few timestamps with the official Smart Grid Dashboard\n"
-        "  [ ] Spot-check values (demand, wind, SNSP) against the official dashboard\n"
-        "  [ ] Check the API operator's terms/licence (contact link in /openapi.json)\n"
-        "  [ ] Confirm the unit of the co2 series (the API says tonnes/hour) on the official dashboard\n"
-        "  [ ] Cite EirGrid's Smart Grid Dashboard as the original source, with your retrieval dates"
+        "\nBefore relying on this data:\n"
+        f"  [ ] Spot-check SOURCE_TZ ({SOURCE_TZ}) and sample values (demand, wind, SNSP) on smartgriddashboard.com\n"
+        "  [ ] Confirm the unit of the co2 series (ROI only; the API labels it as tonnes/hour)\n"
+        "  [ ] Check the API operator's terms/licence in /openapi.json, and note EirGrid's official\n"
+        "      System Data Qtr Hourly archive as a longer historical source if required\n"
+        "  [ ] Cite EirGrid's Smart Grid Dashboard as the original source, with retrieval dates"
     )
     return 0
 
@@ -270,6 +295,11 @@ def pivot_area(pd, area: str):
             p = df.pivot(index="t_utc", columns="series", values=field)
             p.columns = [f"{area}_{field}_{c}" for c in p.columns]
             pieces.append(p)
+            if area == "solar" and field == "actual":
+                # Keep the raw negative night readings, and add a column clipped at 0.0.
+                clipped = p.clip(lower=0.0)
+                clipped.columns = [f"solar_actual_clipped_{c.rsplit('_', 1)[-1]}" for c in p.columns]
+                pieces.append(clipped)
     else:
         prefix = {"interconnection": "ic", "co2": "co2_tph", "snsp": "snsp_pct"}.get(area, area)
         p = df.pivot(index="t_utc", columns="series", values="value")
@@ -295,7 +325,14 @@ def build_wide(pd):
     wide.insert(0, "hour_local", local.hour + local.minute / 60)
     wide.insert(0, "t_local", local.strftime("%Y-%m-%d %H:%M"))
 
-    # Derived columns. These are PROXIES, not official EirGrid metrics.
+    # SNSP is recorded every 30 minutes, so carry it forward by at most one 15-minute step.
+    # This fills the :15 and :45 rows without hiding longer gaps in the data.
+    if "snsp_pct_ALL" in wide:
+        ffilled = wide["snsp_pct_ALL"].ffill(limit=1)
+        wide["snsp_pct_ALL_is_ffill"] = wide["snsp_pct_ALL"].isna() & ffilled.notna()
+        wide["snsp_pct_ALL_ffill30"] = ffilled
+
+    # Derived proxy columns (not official EirGrid metrics).
     for region in ("ROI", "NI", "ALL"):
         a, f = f"wind_actual_{region}", f"wind_forecast_{region}"
         if a in wide and f in wide:
@@ -305,8 +342,8 @@ def build_wide(pd):
             wide[f"wind_share_of_demand_{region}"] = wide[a] / wide[d]
         c = f"co2_tph_{region}"
         if c in wide and d in wide:
-            # tonnes CO2 per hour / MW of demand = t/MWh; x1000 = g/kWh. Check the unit
-            # of co2 against the official dashboard before using this in the report.
+            # Note: dividing ROI tonnes CO2/h by demand leaves out net imports/exports and gives
+            # an average figure rather than a marginal emissions factor. Only use this as a rough check.
             wide[f"co2_intensity_g_per_kwh_approx_{region}"] = wide[c] / wide[d] * 1000
     return wide
 
@@ -327,6 +364,11 @@ def cmd_build(_: argparse.Namespace) -> int:
     wide.to_csv(path)
     print(f"Wrote {path}: {len(wide)} rows x {wide.shape[1]} columns")
     print(f"Range (UTC): {wide.index.min()} to {wide.index.max()}")
+    core_cols = [c for c in ("wind_actual_ROI", "solar_actual_ROI", "demand_ROI", "ic_NET", "co2_tph_ROI", "snsp_pct_ALL_ffill30") if c in wide]
+    if core_cols:
+        last_valid = [wide[c].last_valid_index() for c in core_cols if wide[c].last_valid_index() is not None]
+        if last_valid:
+            print(f"Common end across core series (UTC): {min(last_valid)}")
     return 0
 
 
