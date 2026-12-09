@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "firm-flex"
+version = "0.1.0"
+description = "Data ingestion and simulation workspace for EirGrid CleanerGrid 2027 (Firm Flex)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+# Standard library only for current Stage 1 ingestion (fetch, report, offline tests).
+dependencies = []
+
+[project.optional-dependencies]
+# Pinned below pandas 3 because pandas 3 was blocked by Windows Application Control on one machine.
+build = ["pandas>=2.2,<3"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["src"]
+python_files = ["test_*.py"]
