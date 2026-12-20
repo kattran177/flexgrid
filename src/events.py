@@ -1,275 +1,277 @@
 """
-simulate.py: v0 Monte Carlo engine for "Firm Flex", with T19 event-window wiring.
+events.py: define peak-reduction and surplus-absorption event windows from the
+EirGrid wide analysis table (the output of `eirgrid_ingest.py build`).
 
-WHAT IT MODELS
-One event at a time, for a portfolio of N EV-owning households, in two event types:
-  * peak     : reduce load in an evening window (needs EVs that are DRAWING power)
-  * surplus  : absorb surplus renewable energy overnight (needs EVs PLUGGED IN with room)
+Contract (plan section 8.3):
+    input : wide analysis table (CSV path or list of dicts) with a timestamp column
+            and at least demand_mw, wind_mw, snsp_pct (names configurable)
+    output: list of EventWindow(start, end, type, rule) — one per window
 
-Per simulated event:
-  eligible   = N x eligibility                      (home charging, or inclusive routes in C)
-  enrolled   ~ Binomial(eligible, pP)               drawn ONCE per portfolio (sign-up is fixed)
-  available  ~ Binomial(enrolled, S)                drawn per event (who is available now)
-  responders ~ Binomial(available, p_event)         drawn per event (who does not override)
-  p_event    = sigmoid( logit(pR x (1-f)^k) + z )   z ~ Normal(0, sigma): one SHARED shock per event
-  delivered  = responders x p_eff / 1000   [MW]
-  p_eff      = min(P_kW, E_sess / event_hours) x scale   (an EV cannot shift more energy than it
-               has: long events are energy-limited, which matters for long surplus blocks)
+RULES (documented, so T10 is satisfied by construction)
+-------------------------------------------------------
+PEAK REDUCTION (evening):
+    Winter weekdays (Nov-Feb, excluding 24 Dec-1 Jan).
+    Window = the 2-hour block ending at the evening demand peak, where the
+    evening peak is the maximum of a 2-hour rolling mean of demand between
+    16:00 and 20:00 local time. One window per qualifying day.
+    Rule string records: the block start/end, the peak demand, and the date.
 
-T19 EVENT WINDOWS
-By default (windows=None) the engine behaves exactly as v0: availability comes from the
-register's S_peak / S_surplus and the energy limit uses event_hours_peak / event_hours_surplus.
-If you pass `windows=` (a list of EventWindow from events.py, or a path to event_windows.csv),
-each simulated event is a REAL window: its type picks the availability share, its duration
-drives the energy limit, and the window's start/end/rule are carried into the Result so the
-report can cite them. The window is drawn uniformly from the supplied list (with replacement)
-for each simulated event. Availability is still a share applied to that window — deriving
-S_peak / S_surplus from the archive is the next step after T19, not part of it.
+SURPLUS ABSORPTION (windy night):
+    Any day where the overnight (02:00-06:00 local) mean wind exceeds
+    WIND_THRESHOLD_MW and the overnight mean SNSP is below SNSP_THRESHOLD_PCT.
+    Window = 02:00-06:00 local on that day (4 hours). One window per qualifying
+    night. If the table has no SNSP column, the rule falls back to wind only
+    and says so in the rule string.
 
-DEFINITIONS
-  headline   = N x P_kW / 1000                      every EV owner at full charger power
-  dependable = 10th percentile of delivered MW      met or exceeded in 90% of events (P90)
-  ratio      = dependable / headline        (includes structural losses: who is enrolled and available)
-  firmness   = dependable / expected        (how much of the expected delivery holds at 90%)
+TIMEZONE: the archive is UTC (per the plan's environment note: "timestamps
+appear to be UTC... need confirming against the official dashboard"). All
+window boundaries are defined in LOCAL time (Europe/Dublin) and converted to
+UTC for matching. T08 must confirm the archive's timezone before this is run
+for real; if the archive turns out to be local time, set ARCHIVE_TZ = "local".
 
-SCENARIOS
-  A         opt-in, manual response
-  B         default enrolment, AUTOMATED control with easy override
-  B_manual  default enrolment, prompts only (passive enrolees deliver kW_scale of an active one)
-  C         default + automation + inclusive routes (wider eligibility)
-
-THIS IS v0. Households are identical within a scenario (so the chain above is exact), the
-technical layer (device faults, common-cause failure, rebound) is NOT included, and event
-windows are register placeholders until T10/T19. Hook for the technical layer:
-apply_technical().
+THRESHOLDS are parameters (defaults below) so T10's sensitivity can vary them.
+They are NOT evidence: they are event-definition choices, and the rule string
+records the value used for every window.
 """
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, asdict
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from typing import Iterable, Sequence
 
-import numpy as np
+# --- configuration ---------------------------------------------------------
 
-from params import ParamSet
+ARCHIVE_TZ = "utc"          # "utc" or "local"; confirm in T08
+LOCAL_OFFSET_HOURS = 0      # set to 0 in winter (GMT); the archive is 15-min
+                            # so DST is handled by the caller trimming to winter
+                            # months, where Ireland is on GMT (UTC+0).
 
-SCENARIOS = {
-    "A": dict(elig="S_home", pP="pP_A", pR="pR_A", scale=None),
-    "B": dict(elig="S_home", pP="pP_B", pR="pR_B", scale=None),
-    "B_manual": dict(elig="S_home", pP="pP_B", pR="pR_B_manual", scale="kW_scale"),
-    "C": dict(elig="elig_C", pP="pP_C", pR="pR_C", scale=None),
-}
-EVENTS = {
-    "peak": dict(avail="S_peak", hours="event_hours_peak"),
-    "surplus": dict(avail="S_surplus", hours="event_hours_surplus"),
-}
+PEAK_START_LOCAL = time(16, 0)
+PEAK_END_LOCAL = time(20, 0)
+PEAK_BLOCK_HOURS = 2
+PEAK_MONTHS = (11, 12, 1, 2)          # Nov-Feb
+PEAK_EXCLUDE = ((12, 24), (12, 25), (12, 26), (12, 27), (12, 28), (12, 29),
+                (12, 30), (12, 31), (1, 1))
 
+SURPLUS_START_LOCAL = time(2, 0)
+SURPLUS_END_LOCAL = time(6, 0)
+WIND_THRESHOLD_MW = 3000.0            # overnight mean wind; tune to archive
+SNSP_THRESHOLD_PCT = 60.0             # overnight mean SNSP; tune to archive
 
-def _logit(p):
-    p = np.clip(p, 1e-6, 1 - 1e-6)
-    return np.log(p / (1 - p))
-
-
-def _sigmoid(x):
-    return 1.0 / (1.0 + np.exp(-x))
-
-
-def params_used(scenario: str, event: str) -> list[str]:
-    sc, ev = SCENARIOS[scenario], EVENTS[event]
-    ids = ["N", "P_kW", "E_sess", "sigma", "f_fatigue", "K_events", sc["elig"], sc["pP"], sc["pR"], ev["avail"], ev["hours"]]
-    if sc["scale"]:
-        ids.append(sc["scale"])
-    return ids
-
-
-def apply_technical(delivered_mw: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Hook for the technical layer (device faults, common-cause failure, rebound).
-    v0 returns delivered MW unchanged."""
-    return delivered_mw
-
-
-# --- T19: event-window loading -------------------------------------------------
+# --- data model ------------------------------------------------------------
 
 @dataclass(frozen=True)
-class Window:
-    """One event window, loaded from event_windows.csv (events.py output)."""
-    start: datetime
-    end: datetime
-    type: str            # "peak" | "surplus"
-    rule: str
+class EventWindow:
+    start: datetime          # UTC
+    end: datetime            # UTC
+    type: str                # "peak" | "surplus"
+    rule: str                # human-readable rule + values used
 
-    @property
-    def hours(self) -> float:
-        return (self.end - self.start).total_seconds() / 3600.0
+    def as_dict(self) -> dict:
+        d = asdict(self)
+        d["start"] = self.start.isoformat()
+        d["end"] = self.end.isoformat()
+        return d
 
 
-def load_windows(source) -> list[Window]:
-    """Load event_windows.csv (path or iterable of dicts) into Window objects.
-    Rows with an unknown type or non-positive duration are dropped with a warning."""
+# --- loading ---------------------------------------------------------------
+
+def _to_dt(s) -> datetime:
+    if isinstance(s, datetime):
+        return s
+    s = str(s).strip().replace("Z", "+00:00")
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S%z",
+                "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return datetime.fromisoformat(s)
+
+
+def load_rows(source) -> list[dict]:
+    """Load the wide analysis table. `source` is a CSV path or an iterable of
+    dicts. Column names are matched case-insensitively; the timestamp column
+    may be 'timestamp', 'time', 'datetime' or 'ts'."""
     if isinstance(source, (str, Path)):
         with Path(source).open(newline="", encoding="utf-8-sig") as fh:
             rows = list(csv.DictReader(fh))
     else:
         rows = [dict(r) for r in source]
+    if not rows:
+        return []
+    norm = {k.lower().strip(): k for k in rows[0]}
+    def pick(*names):
+        for n in names:
+            if n in norm:
+                return norm[n]
+        return None
+    c_ts = pick("timestamp", "time", "datetime", "ts")
+    c_dem = pick("demand_mw", "demand", "system_demand_mw")
+    c_wind = pick("wind_mw", "wind", "wind_generation_mw")
+    c_snsp = pick("snsp_pct", "snsp", "snsp_percent")
+    if c_ts is None or c_dem is None:
+        raise ValueError("events.py: need a timestamp column and a demand_mw column")
     out = []
     for r in rows:
-        try:
-            t = str(r["type"]).strip().lower()
-            if t not in EVENTS:
-                continue
-            start = datetime.fromisoformat(str(r["start"]).replace("Z", "+00:00"))
-            end = datetime.fromisoformat(str(r["end"]).replace("Z", "+00:00"))
-        except (KeyError, ValueError):
-            continue
-        if (end - start).total_seconds() <= 0:
-            continue
-        out.append(Window(start, end, t, str(r.get("rule", ""))))
+        out.append({
+            "ts": _to_dt(r[c_ts]),
+            "demand": float(r[c_dem]) if r.get(c_dem) not in (None, "") else None,
+            "wind": float(r[c_wind]) if c_wind and r.get(c_wind) not in (None, "") else None,
+            "snsp": float(r[c_snsp]) if c_snsp and r.get(c_snsp) not in (None, "") else None,
+        })
+    out.sort(key=lambda x: x["ts"])
     return out
 
 
-# --- results -------------------------------------------------------------------
-
-@dataclass
-class Result:
-    scenario: str
-    event: str
-    N: int
-    sigma: float
-    delivered_mw: np.ndarray
-    headline_mw: float
-    p_eff_kw: float
-    summary: dict
-    # T19: the windows actually drawn (one per simulated event) when windows= was
-    # supplied; empty when the register placeholders were used. Kept out of the
-    # summary dict so the CSV schema in run_v0.py is unchanged.
-    window_draw: list[Window] | None = None
+def _to_utc(ts: datetime) -> datetime:
+    """Archive is UTC per ARCHIVE_TZ; if it's local, Ireland is GMT in winter."""
+    if ts.tzinfo is not None:
+        return ts.astimezone(timezone.utc)
+    if ARCHIVE_TZ == "utc":
+        return ts.replace(tzinfo=timezone.utc)
+    return (ts + timedelta(hours=LOCAL_OFFSET_HOURS)).replace(tzinfo=timezone.utc)
 
 
-def summarise(delivered: np.ndarray, headline: float) -> dict:
-    dep = float(np.percentile(delivered, 10))  # met or exceeded in 90% of events
-    return {
-        "headline_mw": headline,
-        "expected_mw": float(delivered.mean()),
-        "median_mw": float(np.median(delivered)),
-        "dependable_p90_mw": dep,
-        "reliability_ratio": dep / headline if headline else float("nan"),
-        "expected_ratio": float(delivered.mean()) / headline if headline else float("nan"),
-        # firmness: how much of the EXPECTED delivery can be counted on at 90%. Unlike the
-        # reliability ratio, it ignores structural losses (who is enrolled and available) and
-        # isolates the variability risk a TSO actually has to plan around.
-        "firmness": dep / float(delivered.mean()) if delivered.mean() > 0 else float("nan"),
-        "sd_mw": float(delivered.std()),
-    }
+def _local_date(ts_utc: datetime) -> date:
+    return (ts_utc + timedelta(hours=LOCAL_OFFSET_HOURS)).date()
 
 
-def run_scenario(
-    ps: ParamSet,
-    scenario: str,
-    event: str,
-    case: str = "central",
-    overrides: dict | None = None,
-    N: int | None = None,
-    sigma: float | None = None,
-    portfolios: int = 200,
-    events: int = 50,
-    seed: int = 1,
-    fatigue: bool = True,
-    windows: list[Window] | str | Path | None = None,
-) -> Result:
-    if scenario not in SCENARIOS:
-        raise KeyError(f"Unknown scenario {scenario!r}; choose from {list(SCENARIOS)}")
-    if event not in EVENTS:
-        raise KeyError(f"Unknown event {event!r}; choose from {list(EVENTS)}")
-    sc, ev = SCENARIOS[scenario], EVENTS[event]
-    overrides = overrides or {}
-    v = lambda pid: float(overrides[pid]) if pid in overrides else ps.get(pid, case)
-
-    rng = np.random.default_rng(seed)
-    n_hh = int(round(N if N is not None else v("N")))
-    sig = float(sigma) if sigma is not None else v("sigma")
-    P, E = v("P_kW"), v("E_sess")
-    scale = v(sc["scale"]) if sc["scale"] else 1.0
-
-    # T19: if windows are supplied, filter to this event type and draw one per event.
-    # The drawn window's duration drives the energy limit; the register's
-    # event_hours_* is ignored when windows are in use.
-    win_list: list[Window] | None = None
-    if windows is not None:
-        ws = load_windows(windows) if isinstance(windows, (str, Path)) else list(windows)
-        win_list = [w for w in ws if w.type == event]
-        if not win_list:
-            raise ValueError(f"No windows of type {event!r} in the supplied windows "
-                             f"({len(ws)} loaded). Check events.py output or pass windows=None.")
-        hours_draw = np.array([win_list[i].hours for i in
-                               rng.integers(0, len(win_list), size=(portfolios, events))])
-        hours = float(hours_draw.mean())   # headline energy limit uses the mean; per-event uses hours_draw
-    else:
-        hours = v(ev["hours"])
-        hours_draw = None
-
-    # Energy limit: an EV cannot deliver more than it holds. With windows, the limit
-    # is per-event (long surplus blocks are energy-limited, short peak events are not).
-    if hours_draw is None:
-        p_eff_kw = min(P, E / hours) * scale
-        p_eff_kw_draw = None
-    else:
-        p_eff_kw_draw = np.minimum(P, E / np.maximum(hours_draw, 1e-9)) * scale
-        p_eff_kw = float(p_eff_kw_draw.mean())   # reported average, for the summary
-
-    eligible = int(round(n_hh * v(sc["elig"])))
-    enrolled = rng.binomial(eligible, v(sc["pP"]), size=(portfolios, 1))
-    enrolled = np.repeat(enrolled, events, axis=1)
-    available = rng.binomial(enrolled, v(ev["avail"]))
-
-    f = v("f_fatigue") if fatigue else 0.0
-    K = max(int(round(v("K_events"))), 1)
-    k = rng.integers(0, K, size=(portfolios, events))
-    pR_eff = v(sc["pR"]) * (1.0 - f) ** k
-    z = rng.normal(0.0, sig, size=(portfolios, events)) if sig > 0 else 0.0
-    p_event = _sigmoid(_logit(pR_eff) + z)
-    responders = rng.binomial(available, p_event)
-
-    if p_eff_kw_draw is None:
-        delivered = (responders * p_eff_kw / 1000.0).ravel()
-    else:
-        delivered = (responders * p_eff_kw_draw / 1000.0).ravel()
-
-    delivered = apply_technical(delivered, rng)
-    headline = n_hh * P / 1000.0
-
-    # T19: record the drawn windows (flattened, one per simulated event) when in use.
-    window_draw = None
-    if win_list is not None:
-        idx = rng.integers(0, len(win_list), size=(portfolios, events)).ravel()  # same shape as delivered
-        window_draw = [win_list[i] for i in idx]
-
-    return Result(scenario, event, n_hh, sig, delivered, headline, p_eff_kw,
-                  summarise(delivered, headline), window_draw=window_draw)
+def _local_time(ts_utc: datetime) -> time:
+    return (ts_utc + timedelta(hours=LOCAL_OFFSET_HOURS)).time()
 
 
-def expected_share(ps: ParamSet, scenario: str, event: str, case: str = "central",
-                   overrides: dict | None = None, hours: float | None = None) -> float:
-    """Closed-form expected delivered / headline with sigma = 0 and no fatigue. A sanity check.
-    T19: pass `hours=` to override the register's event_hours_* (e.g. the mean window duration)."""
-    sc, ev = SCENARIOS[scenario], EVENTS[event]
-    overrides = overrides or {}
-    v = lambda pid: float(overrides[pid]) if pid in overrides else ps.get(pid, case)
-    P, E = v("P_kW"), v("E_sess")
-    h = float(hours) if hours is not None else v(ev["hours"])
-    scale = v(sc["scale"]) if sc["scale"] else 1.0
-    return v(sc["elig"]) * v(sc["pP"]) * v(ev["avail"]) * v(sc["pR"]) * (min(P, E / h) * scale / P)
+# --- rules -----------------------------------------------------------------
+
+def _is_peak_day(d: date) -> bool:
+    if d.month not in PEAK_MONTHS:
+        return False
+    if (d.month, d.day) in PEAK_EXCLUDE:
+        return False
+    return d.weekday() < 5   # Mon-Fri
 
 
-def tornado(ps: ParamSet, scenario: str, event: str, **kw) -> list[dict]:
-    """One-at-a-time sensitivity of the reliability ratio to each parameter's low and high.
-    T19: passes windows= through to run_scenario if supplied in kw."""
-    base = run_scenario(ps, scenario, event, **kw).summary["reliability_ratio"]
-    rows = []
-    for pid in params_used(scenario, event):
-        if pid == "N":
-            continue  # portfolio size is explored separately
-        lo = run_scenario(ps, scenario, event, overrides={pid: ps.get(pid, "low")}, **kw).summary["reliability_ratio"]
-        hi = run_scenario(ps, scenario, event, overrides={pid: ps.get(pid, "high")}, **kw).summary["reliability_ratio"]
-        rows.append({"param": pid, "ratio_at_low": lo, "ratio_at_high": hi, "base": base, "swing": abs(hi - lo)})
-    return sorted(rows, key=lambda r: -r["swing"])
+def find_peak_windows(rows: Sequence[dict]) -> list[EventWindow]:
+    """One 2-hour window per winter weekday, ending at the evening demand peak."""
+    by_day: dict[date, list[dict]] = {}
+    for r in rows:
+        if r["demand"] is None:
+            continue
+        t = _to_utc(r["ts"])
+        d = _local_date(t)
+        if _is_peak_day(d):
+            by_day.setdefault(d, []).append(r)
+
+    windows = []
+    for d, day_rows in sorted(by_day.items()):
+        # candidate block starts on the 15-min grid from 16:00 to 18:00 local
+        best = None
+        for start_h in range(PEAK_START_LOCAL.hour,
+                             PEAK_END_LOCAL.hour - PEAK_BLOCK_HOURS + 1):
+            block = [r for r in day_rows
+                     if start_h <= _local_time(_to_utc(r["ts"])).hour
+                     < start_h + PEAK_BLOCK_HOURS]
+            if not block:
+                continue
+            mean_dem = sum(r["demand"] for r in block) / len(block)
+            if best is None or mean_dem > best[0]:
+                best = (mean_dem, start_h)
+        if best is None:
+            continue
+        mean_dem, start_h = best
+        start_local = datetime.combine(d, time(start_h, 0))
+        end_local = start_local + timedelta(hours=PEAK_BLOCK_HOURS)
+        start_utc = (start_local - timedelta(hours=LOCAL_OFFSET_HOURS)).replace(tzinfo=timezone.utc)
+        end_utc = (end_local - timedelta(hours=LOCAL_OFFSET_HOURS)).replace(tzinfo=timezone.utc)
+        rule = (f"peak: winter weekday {d.isoformat()}; "
+                f"2h block ending at evening demand peak "
+                f"(block {start_h:02d}:00-{start_h + PEAK_BLOCK_HOURS:02d}:00 local); "
+                f"mean demand {mean_dem:.0f} MW; "
+                f"months {PEAK_MONTHS}; exclude {PEAK_EXCLUDE}")
+        windows.append(EventWindow(start_utc, end_utc, "peak", rule))
+    return windows
+
+
+def find_surplus_windows(rows: Sequence[dict]) -> list[EventWindow]:
+    """One 4-hour overnight window per windy night (wind high, SNSP low)."""
+    by_day: dict[date, list[dict]] = {}
+    for r in rows:
+        t = _to_utc(r["ts"])
+        lt = _local_time(t)
+        if SURPLUS_START_LOCAL <= lt < SURPLUS_END_LOCAL:
+            by_day.setdefault(_local_date(t), []).append(r)
+
+    windows = []
+    for d, night_rows in sorted(by_day.items()):
+        winds = [r["wind"] for r in night_rows if r["wind"] is not None]
+        snsps = [r["snsp"] for r in night_rows if r["snsp"] is not None]
+        if not winds:
+            continue
+        mean_wind = sum(winds) / len(winds)
+        mean_snsp = (sum(snsps) / len(snsps)) if snsps else None
+        ok_wind = mean_wind >= WIND_THRESHOLD_MW
+        ok_snsp = (mean_snsp is not None and mean_snsp <= SNSP_THRESHOLD_PCT)
+        if snsps:
+            qualifies = ok_wind and ok_snsp
+            why = (f"mean wind {mean_wind:.0f} MW (>= {WIND_THRESHOLD_MW:.0f}), "
+                   f"mean SNSP {mean_snsp:.1f}% (<= {SNSP_THRESHOLD_PCT:.1f}%)")
+        else:
+            qualifies = ok_wind
+            why = (f"mean wind {mean_wind:.0f} MW (>= {WIND_THRESHOLD_MW:.0f}); "
+                   f"no SNSP column, wind-only rule")
+        if not qualifies:
+            continue
+        start_local = datetime.combine(d, SURPLUS_START_LOCAL)
+        end_local = datetime.combine(d, SURPLUS_END_LOCAL)
+        start_utc = (start_local - timedelta(hours=LOCAL_OFFSET_HOURS)).replace(tzinfo=timezone.utc)
+        end_utc = (end_local - timedelta(hours=LOCAL_OFFSET_HOURS)).replace(tzinfo=timezone.utc)
+        rule = (f"surplus: {d.isoformat()} 02:00-06:00 local; {why}; "
+                f"window {SURPLUS_START_LOCAL.strftime('%H:%M')}-"
+                f"{SURPLUS_END_LOCAL.strftime('%H:%M')} local")
+        windows.append(EventWindow(start_utc, end_utc, "surplus", rule))
+    return windows
+
+
+def define_windows(source, types=("peak", "surplus")) -> list[EventWindow]:
+    """Top-level: load the archive and return all event windows, sorted by start."""
+    rows = load_rows(source)
+    out: list[EventWindow] = []
+    if "peak" in types:
+        out += find_peak_windows(rows)
+    if "surplus" in types:
+        out += find_surplus_windows(rows)
+    out.sort(key=lambda w: w.start)
+    return out
+
+
+def write_windows(windows: Iterable[EventWindow], path: str | Path) -> None:
+    path = Path(path)
+    rows = [w.as_dict() for w in windows]
+    if not rows:
+        path.write_text("start,end,type,rule\n")
+        return
+    with path.open("w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=["start", "end", "type", "rule"])
+        w.writeheader()
+        w.writerows(rows)
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="Define event windows from eirgrid_wide.csv")
+    ap.add_argument("--archive", default="data/processed/eirgrid_wide.csv")
+    ap.add_argument("--out", default="data/processed/event_windows.csv")
+    ap.add_argument("--types", nargs="+", default=["peak", "surplus"],
+                    choices=["peak", "surplus"])
+    args = ap.parse_args()
+    ws = define_windows(args.archive, tuple(args.types))
+    write_windows(ws, args.out)
+    n_peak = sum(1 for w in ws if w.type == "peak")
+    n_sur = sum(1 for w in ws if w.type == "surplus")
+    print(f"Wrote {len(ws)} windows ({n_peak} peak, {n_sur} surplus) to {args.out}")
+    for w in ws[:3]:
+        print(" ", w.type, w.start.isoformat(), "->", w.end.isoformat())
+        print("    rule:", w.rule)

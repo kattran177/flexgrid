@@ -1,5 +1,5 @@
 """
-simulate.py: v0 Monte Carlo engine for "Firm Flex", with T19 event-window wiring.
+simulate.py: v0 Monte Carlo engine for "Firm Flex".
 
 WHAT IT MODELS
 One event at a time, for a portfolio of N EV-owning households, in two event types:
@@ -16,16 +16,6 @@ Per simulated event:
   p_eff      = min(P_kW, E_sess / event_hours) x scale   (an EV cannot shift more energy than it
                has: long events are energy-limited, which matters for long surplus blocks)
 
-T19 EVENT WINDOWS
-By default (windows=None) the engine behaves exactly as v0: availability comes from the
-register's S_peak / S_surplus and the energy limit uses event_hours_peak / event_hours_surplus.
-If you pass `windows=` (a list of EventWindow from events.py, or a path to event_windows.csv),
-each simulated event is a REAL window: its type picks the availability share, its duration
-drives the energy limit, and the window's start/end/rule are carried into the Result so the
-report can cite them. The window is drawn uniformly from the supplied list (with replacement)
-for each simulated event. Availability is still a share applied to that window — deriving
-S_peak / S_surplus from the archive is the next step after T19, not part of it.
-
 DEFINITIONS
   headline   = N x P_kW / 1000                      every EV owner at full charger power
   dependable = 10th percentile of delivered MW      met or exceeded in 90% of events (P90)
@@ -40,15 +30,12 @@ SCENARIOS
 
 THIS IS v0. Households are identical within a scenario (so the chain above is exact), the
 technical layer (device faults, common-cause failure, rebound) is NOT included, and event
-windows are register placeholders until T10/T19. Hook for the technical layer:
-apply_technical().
+windows are placeholders until you define them from the EirGrid archive. Hook for the
+technical layer: apply_technical().
 """
 from __future__ import annotations
 
-import csv
 from dataclasses import dataclass
-from datetime import datetime
-from pathlib import Path
 
 import numpy as np
 
@@ -89,47 +76,6 @@ def apply_technical(delivered_mw: np.ndarray, rng: np.random.Generator) -> np.nd
     return delivered_mw
 
 
-# --- T19: event-window loading -------------------------------------------------
-
-@dataclass(frozen=True)
-class Window:
-    """One event window, loaded from event_windows.csv (events.py output)."""
-    start: datetime
-    end: datetime
-    type: str            # "peak" | "surplus"
-    rule: str
-
-    @property
-    def hours(self) -> float:
-        return (self.end - self.start).total_seconds() / 3600.0
-
-
-def load_windows(source) -> list[Window]:
-    """Load event_windows.csv (path or iterable of dicts) into Window objects.
-    Rows with an unknown type or non-positive duration are dropped with a warning."""
-    if isinstance(source, (str, Path)):
-        with Path(source).open(newline="", encoding="utf-8-sig") as fh:
-            rows = list(csv.DictReader(fh))
-    else:
-        rows = [dict(r) for r in source]
-    out = []
-    for r in rows:
-        try:
-            t = str(r["type"]).strip().lower()
-            if t not in EVENTS:
-                continue
-            start = datetime.fromisoformat(str(r["start"]).replace("Z", "+00:00"))
-            end = datetime.fromisoformat(str(r["end"]).replace("Z", "+00:00"))
-        except (KeyError, ValueError):
-            continue
-        if (end - start).total_seconds() <= 0:
-            continue
-        out.append(Window(start, end, t, str(r.get("rule", ""))))
-    return out
-
-
-# --- results -------------------------------------------------------------------
-
 @dataclass
 class Result:
     scenario: str
@@ -140,10 +86,6 @@ class Result:
     headline_mw: float
     p_eff_kw: float
     summary: dict
-    # T19: the windows actually drawn (one per simulated event) when windows= was
-    # supplied; empty when the register placeholders were used. Kept out of the
-    # summary dict so the CSV schema in run_v0.py is unchanged.
-    window_draw: list[Window] | None = None
 
 
 def summarise(delivered: np.ndarray, headline: float) -> dict:
@@ -175,7 +117,6 @@ def run_scenario(
     events: int = 50,
     seed: int = 1,
     fatigue: bool = True,
-    windows: list[Window] | str | Path | None = None,
 ) -> Result:
     if scenario not in SCENARIOS:
         raise KeyError(f"Unknown scenario {scenario!r}; choose from {list(SCENARIOS)}")
@@ -189,35 +130,9 @@ def run_scenario(
     n_hh = int(round(N if N is not None else v("N")))
     sig = float(sigma) if sigma is not None else v("sigma")
     P, E = v("P_kW"), v("E_sess")
+    hours = v(ev["hours"])
     scale = v(sc["scale"]) if sc["scale"] else 1.0
-
-    # T19: if windows are supplied, filter to this event type and draw one per event.
-    # The drawn window's duration drives the energy limit; the register's
-    # event_hours_* is ignored when windows are in use.
-    win_list: list[Window] | None = None
-    idx = None
-    if windows is not None:
-        ws = load_windows(windows) if isinstance(windows, (str, Path)) else list(windows)
-        win_list = [w for w in ws if w.type == event]
-        if not win_list:
-            raise ValueError(f"No windows of type {event!r} in the supplied windows "
-                             f"({len(ws)} loaded). Check events.py output or pass windows=None.")
-        win_hours = np.array([w.hours for w in win_list])
-        idx = rng.integers(0, len(win_list), size=(portfolios, events))
-        hours_draw = win_hours[idx]                  # shape (portfolios, events)
-        hours = float(hours_draw.mean())             # headline energy limit uses the mean
-    else:
-        hours = v(ev["hours"])
-        hours_draw = None
-
-    # Energy limit: an EV cannot deliver more than it holds. With windows, the limit
-    # is per-event (long surplus blocks are energy-limited, short peak events are not).
-    if hours_draw is None:
-        p_eff_kw = min(P, E / hours) * scale
-        p_eff_kw_draw = None
-    else:
-        p_eff_kw_draw = np.minimum(P, E / np.maximum(hours_draw, 1e-9)) * scale
-        p_eff_kw = float(p_eff_kw_draw.mean())       # reported average, for the summary
+    p_eff_kw = min(P, E / hours) * scale
 
     eligible = int(round(n_hh * v(sc["elig"])))
     enrolled = rng.binomial(eligible, v(sc["pP"]), size=(portfolios, 1))
@@ -232,38 +147,24 @@ def run_scenario(
     p_event = _sigmoid(_logit(pR_eff) + z)
     responders = rng.binomial(available, p_event)
 
-    if p_eff_kw_draw is None:
-        delivered = (responders * p_eff_kw / 1000.0).ravel()
-    else:
-        delivered = (responders * p_eff_kw_draw / 1000.0).ravel()
-
+    delivered = (responders * p_eff_kw / 1000.0).ravel()
     delivered = apply_technical(delivered, rng)
     headline = n_hh * P / 1000.0
+    return Result(scenario, event, n_hh, sig, delivered, headline, p_eff_kw, summarise(delivered, headline))
 
-    # T19: record the drawn windows (flattened, one per simulated event) when in use.
-    window_draw = None
-    if win_list is not None:
-        window_draw = [win_list[i] for i in idx.flat]
 
-    return Result(scenario, event, n_hh, sig, delivered, headline, p_eff_kw,
-                  summarise(delivered, headline), window_draw=window_draw)
-
-def expected_share(ps: ParamSet, scenario: str, event: str, case: str = "central",
-                   overrides: dict | None = None, hours: float | None = None) -> float:
-    """Closed-form expected delivered / headline with sigma = 0 and no fatigue. A sanity check.
-    T19: pass `hours=` to override the register's event_hours_* (e.g. the mean window duration)."""
+def expected_share(ps: ParamSet, scenario: str, event: str, case: str = "central", overrides: dict | None = None) -> float:
+    """Closed-form expected delivered / headline with sigma = 0 and no fatigue. A sanity check."""
     sc, ev = SCENARIOS[scenario], EVENTS[event]
     overrides = overrides or {}
     v = lambda pid: float(overrides[pid]) if pid in overrides else ps.get(pid, case)
-    P, E = v("P_kW"), v("E_sess")
-    h = float(hours) if hours is not None else v(ev["hours"])
+    P, E, hours = v("P_kW"), v("E_sess"), v(ev["hours"])
     scale = v(sc["scale"]) if sc["scale"] else 1.0
-    return v(sc["elig"]) * v(sc["pP"]) * v(ev["avail"]) * v(sc["pR"]) * (min(P, E / h) * scale / P)
+    return v(sc["elig"]) * v(sc["pP"]) * v(ev["avail"]) * v(sc["pR"]) * (min(P, E / hours) * scale / P)
 
 
 def tornado(ps: ParamSet, scenario: str, event: str, **kw) -> list[dict]:
-    """One-at-a-time sensitivity of the reliability ratio to each parameter's low and high.
-    T19: passes windows= through to run_scenario if supplied in kw."""
+    """One-at-a-time sensitivity of the reliability ratio to each parameter's low and high."""
     base = run_scenario(ps, scenario, event, **kw).summary["reliability_ratio"]
     rows = []
     for pid in params_used(scenario, event):
