@@ -31,11 +31,13 @@ from params import load_params
 from simulate import EVENTS, SCENARIOS, params_used, run_scenario, tornado
 
 
-def evidence_summary(ps, scenario_list):
+def evidence_summary(ps, scenario_list, windows=None):
     used = set()
     for s in scenario_list:
         for e in EVENTS:
             used.update(params_used(s, e))
+    if windows is not None:
+        used -= {"event_hours_peak", "event_hours_surplus"}
     verified = sorted(p for p in used if ps.is_verified(p) and p not in ps.defaults_used)
     defaults = sorted(set(ps.defaults_used) & used)
     unchecked = sorted(p for p in used if p not in verified and p not in defaults)
@@ -52,12 +54,15 @@ def main(argv=None) -> int:
     ap.add_argument("--events", type=int, default=50)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--no-plots", action="store_true")
+    ap.add_argument("--windows", default=None, help="path to event_windows.csv from events.py (T19); default uses register placeholders")
     args = ap.parse_args(argv)
 
     ps = load_params(args.params)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    kw = dict(portfolios=args.portfolios, events=args.events, seed=args.seed)
+    kw = dict(portfolios=args.portfolios, events=args.events, seed=args.seed, windows=args.windows)
+    if args.windows:
+        kw["windows"] = args.windows
 
     print("=" * 78)
     print("v0 MODEL: PLACEHOLDER-GRADE OUTPUT. Not for the report until parameters are verified.")
