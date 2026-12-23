@@ -112,7 +112,8 @@ def main(argv=None) -> int:
         return 0
 
     # fig1: distribution (focus scenario, both events, independent vs correlated)
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+    n = len(EVENTS)
+    fig, axes = plt.subplots(1, n, figsize=(5.5 * n, 4))
     for ax, event in zip(axes, EVENTS):
         for label, sigma, colour in (("independent", 0.0, "#1f77b4"), ("correlated", None, "#d62728")):
             r = run_scenario(ps, args.focus, event, N=N0, sigma=sigma, **kw)
@@ -131,7 +132,8 @@ def main(argv=None) -> int:
     plt.close(fig)
 
     # fig2: ratio vs N
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+    n = len(EVENTS)
+    fig, axes = plt.subplots(1, n, figsize=(5.5 * n, 4))
     Ns = sorted({int(r["N"]) for r in sweep})
     for ax, event in zip(axes, EVENTS):
         for label, ls in (("independent", "-"), ("correlated", "--")):
@@ -149,7 +151,8 @@ def main(argv=None) -> int:
     plt.close(fig)
 
     # fig3: scenario comparison
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+    n = len(EVENTS)
+    fig, axes = plt.subplots(1, n, figsize=(5.5 * n, 4))
     for ax, event in zip(axes, EVENTS):
         sub = [r for r in comp if r["event"] == event]
         ax.bar([r["scenario"] for r in sub], [r["reliability_ratio"] for r in sub], color="#4c78a8")
@@ -161,7 +164,8 @@ def main(argv=None) -> int:
     plt.close(fig)
 
     # fig4: tornado
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+    n = len(EVENTS)
+    fig, axes = plt.subplots(1, n, figsize=(5.5 * n, 4))
     for ax, event in zip(axes, EVENTS):
         data = [r for r in sens if r["event"] == event][:8][::-1]
         base = data[0]["base"] if data else 0.0

@@ -62,7 +62,8 @@ SCENARIOS = {
 }
 EVENTS = {
     "peak": dict(avail="S_peak", hours="event_hours_peak"),
-    "surplus": dict(avail="S_surplus", hours="event_hours_surplus"),
+    "surplus_overnight": dict(avail="S_surplus", hours="event_hours_surplus"),
+    "surplus_midday": dict(avail="S_surplus_midday", hours="event_hours_surplus"),
 }
 
 
