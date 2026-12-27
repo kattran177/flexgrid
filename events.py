@@ -61,7 +61,7 @@ PEAK_EXCLUDE = ((12, 24), (12, 25), (12, 26), (12, 27), (12, 28), (12, 29),
 
 SURPLUS_START_LOCAL = time(2, 0)
 SURPLUS_END_LOCAL = time(6, 0)
-WIND_THRESHOLD_MW = 3000.0
+WIND_THRESHOLD_MW = 2750.0
 SNSP_THRESHOLD_PCT = 60.0
 
 # midday surplus (solar season)
@@ -243,7 +243,7 @@ def find_surplus_windows(
         if snsps:
             qualifies = ok_wind and ok_snsp
             why = (f"mean wind {mean_wind:.0f} MW (>= {wind_threshold_mw:.0f}), "
-                   f"mean SNSP {mean_snsp:.1f}% (>= {snsp_threshold_pct:.1f}%)")
+                   f"mean SNSP {mean_snsp:.1f}% (>= {snsp_threshold_pct:.1f}%, snsp_pct_ALL_ffill30)")
         else:
             qualifies = ok_wind
             why = (f"mean wind {mean_wind:.0f} MW (>= {wind_threshold_mw:.0f}); "
@@ -290,7 +290,7 @@ def find_midday_windows(
         if snsps:
             qualifies = ok_ren and ok_snsp
             why = (f"mean wind+solar {mean_ren:.0f} MW (>= {renewable_threshold_mw:.0f}), "
-                   f"mean SNSP {mean_snsp:.1f}% (>= {snsp_threshold_pct:.1f}%)")
+                   f"mean SNSP {mean_snsp:.1f}% (>= {snsp_threshold_pct:.1f}%, snsp_pct_ALL_ffill30)")
         else:
             qualifies = ok_ren
             why = (f"mean wind+solar {mean_ren:.0f} MW (>= {renewable_threshold_mw:.0f}); "

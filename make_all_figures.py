@@ -184,18 +184,45 @@ def main(argv=None) -> int:
     fig.savefig(out / "fig4_tornado.png", dpi=150)
     plt.close(fig)
 
-    # fig5: value
-    fig, axes = plt.subplots(1, 3, figsize=(13, 3.5))
-    axes[0].bar([args.focus], [peak_rows[0]["share_of_peak_pct"]], color="#4c78a8")
-    axes[0].set_title("peak: share of Peak_MW")
+    # fig5: value — annotate each bar with absolute MW and percentage so the
+    # tiny bars are readable; note that all numbers are per-event at N=N0.
+    fig, axes = plt.subplots(1, 3, figsize=(13, 4.2))
+    # panel 0: peak dependable MW as share of Peak_MW
+    bars0 = axes[0].bar([args.focus], [peak_rows[0]["share_of_peak_pct"]], color="#4c78a8")
+    for bar, row in zip(bars0, peak_rows):
+        axes[0].text(bar.get_x() + bar.get_width() / 2,
+                     bar.get_height() + max(peak_rows[0]["share_of_peak_pct"] * 0.03, 0.001),
+                     f"{row['dependable_mw']:.2f} MW\n({row['share_of_peak_pct']:.3f}%)",
+                     ha="center", va="bottom", fontsize=8)
+    axes[0].set_title("peak: dependable MW as % of Peak_MW")
+    axes[0].set_ylabel("share of Peak_MW (%)")
+    axes[0].set_ylim(0, peak_rows[0]["share_of_peak_pct"] * 1.5)
+    # panel 1: surplus GWh per event as share of annual DD_GWh
     ev_labels = [r["event"].replace("surplus_", "") for r in surplus_rows]
-    axes[1].bar(ev_labels, [r["share_of_dd_pct"] for r in surplus_rows], color="#4c78a8")
-    axes[1].set_title("surplus: share of DD_GWh per event")
-    axes[2].bar(ev_labels, [r["co2_tonnes_per_event"] for r in co2_rows], color="#4c78a8")
-    axes[2].set_title("CO2: tonnes per event")
+    bars1 = axes[1].bar(ev_labels, [r["share_of_dd_pct"] for r in surplus_rows], color="#4c78a8")
+    max_dd = max(r["share_of_dd_pct"] for r in surplus_rows)
+    for bar, row in zip(bars1, surplus_rows):
+        axes[1].text(bar.get_x() + bar.get_width() / 2,
+                     bar.get_height() + max_dd * 0.03,
+                     f"{row['dependable_mw']:.2f} MW\n{row['gwh_per_event']:.4f} GWh\n({row['share_of_dd_pct']:.4f}%)",
+                     ha="center", va="bottom", fontsize=7)
+    axes[1].set_title("surplus: GWh per event as % of DD_GWh")
+    axes[1].set_ylabel("share of DD_GWh (%)")
+    axes[1].set_ylim(0, max_dd * 1.6)
+    # panel 2: CO2 tonnes avoided per event
+    bars2 = axes[2].bar(ev_labels, [r["co2_tonnes_per_event"] for r in co2_rows], color="#4c78a8")
+    max_co2 = max(r["co2_tonnes_per_event"] for r in co2_rows)
+    for bar, row in zip(bars2, co2_rows):
+        axes[2].text(bar.get_x() + bar.get_width() / 2,
+                     bar.get_height() + max_co2 * 0.03,
+                     f"{row['co2_tonnes_per_event']:.1f} t",
+                     ha="center", va="bottom", fontsize=8)
+    axes[2].set_title("CO2: tonnes avoided per event")
+    axes[2].set_ylabel("tonnes CO2 per event")
+    axes[2].set_ylim(0, max_co2 * 1.4)
     for ax in axes:
         ax.tick_params(axis="x", rotation=0)
-    fig.suptitle("v0 PLACEHOLDER: value translation (per event, not annual)")
+    fig.suptitle(f"v0 PLACEHOLDER: value per event, scenario {args.focus}, N={N0:,} — not annual totals")
     fig.tight_layout()
     fig.savefig(out / "fig5_value.png", dpi=150)
     plt.close(fig)
