@@ -40,8 +40,14 @@ def evidence_summary(ps, scenario_list, windows=None):
         used -= {"event_hours_peak", "event_hours_surplus"}
     verified = sorted(p for p in used if ps.is_verified(p) and p not in ps.defaults_used)
     defaults = sorted(set(ps.defaults_used) & used)
-    unchecked = sorted(p for p in used if p not in verified and p not in defaults)
-    return verified, unchecked, defaults
+    # NEW: distinguish unchecked (source found, not read) from assumption (no source)
+    unchecked = sorted(p for p in used
+                       if p not in verified and p not in defaults
+                       and "unchecked" in ps.status(p).lower())
+    assumption = sorted(p for p in used
+                        if p not in verified and p not in defaults
+                        and "unchecked" not in ps.status(p).lower())
+    return verified, unchecked, assumption, defaults
 
 
 def main(argv=None) -> int:
@@ -101,10 +107,13 @@ def main(argv=None) -> int:
         w.writeheader()
         w.writerows(sens)
 
-    verified, unchecked, defaults = evidence_summary(ps, args.scenarios, windows=args.windows)
-    print(f"\nParameters used: {len(verified)} verified, {len(unchecked)} unchecked, {len(defaults)} CODE DEFAULTS")
+    verified, unchecked, assumption, defaults = evidence_summary(ps, args.scenarios, windows=args.windows)
+    print(f"\nParameters used: {len(verified)} verified, {len(unchecked)} source-found-unchecked, "
+      f"{len(assumption)} assumption, {len(defaults)} CODE DEFAULTS")
     if unchecked:
-        print("  unchecked :", ", ".join(unchecked))
+        print("  source found unchecked :", ", ".join(unchecked))
+    if assumption:
+        print("  assumption (no source)  :", ", ".join(assumption))
     if defaults:
         print("  CODE DEFAULTS (not in your CSV, replace them):", ", ".join(defaults))
     for n in ps.notes:
