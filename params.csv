@@ -1,0 +1,31 @@
+Param ID,Parameter,Used for,Unit,Low,Central,High,Status,Description
+N,Portfolio size (EVs in portfolio),Portfolio-size test,EVs,1000,10000,100000,Assumption,EV-owning households in the portfolio (a scenario choice not evidence; central 10000 is the design point)
+EV_2030,EV count in 2030 (TES scenario),Scale anchor for N,EVs,,950000,,Verified,EV count in 2030 from Roadmap Jan 2026 slide
+P_kW,Home charger rating,Headline H = N x P; delivered MW,kW,3.6,7,7.4,Verified,Typical installed home charger power
+E_sess,Session energy,Surplus absorption headroom,kWh,8,12,18,Verified,Energy per home session
+T_plug,Plug-in duration,Availability (surplus window),hours,9,11.5,14,Verified,Typical connected time per session
+S_home,Share of EV owners with home charging,Availability / inclusion,share,0.8,0.86,0.95,Verified,Share of EV owners with home charging (not share of events)
+S_peak,Share of EVs drawing power in the evening peak,Availability (peak reduction),share,0.03,0.06,0.12,Verified,Share of EV owners who charged in evening peak (window undefined)
+S_surplus,Share of EVs plugged in with spare capacity in a windy overnight window,Availability (surplus overnight),share,0.35,0.55,0.75,Assumption,Share plugged in with spare capacity on a windy overnight window (02:00-06:00; derived once T10 defines window)
+S_surplus_midday,Share of EVs with spare capacity in a midday renewable surplus window,Availability (surplus midday),share,0.10,0.20,0.35,Assumption,Share with spare capacity in a midday window (solar season 11:00-15:00; much lower than overnight because EVs are away from home)
+pP_A,p_participate scenario A (baseline opt-in),Participation,share,0.01,0.15,0.25,Verified,Participation scenario A opt-in
+pP_B,p_participate scenario B (defaults prompts trusted messengers),Participation,share,0.65,0.8,0.92,Assumption,Participation scenario B default enrolment
+pP_C,p_participate scenario C (inclusive routes),Participation / inclusion,share,0.75,0.88,0.95,Assumption,Participation scenario C inclusive routes
+pR_A,p_respond scenario A,Response,share,0.2,0.32,0.45,Verified,Response scenario A manual
+pR_B,p_respond scenario B,Response,share,0.7,0.78,0.87,Verified,Response scenario B automated default with easy override
+pR_B_manual,p_respond scenario B-manual,Response,share,0.25,0.45,0.65,Assumption,Response scenario B-manual prompts without automation
+pR_C,p_respond scenario C,Response,share,0.85,0.9,0.95,Verified,Response scenario C optimised automation
+sigma,Shared-shock standard deviation,Shared shock,logit SD,0,1,1.5,Assumption,Size of the shared event-level shock (a modelling choice)
+f_fatigue,Response decline with event frequency,Sensitivity (P2),per event,0.001,0.005,0.015,Assumption,Decline in response per previous event
+sh_renter,Population share: renters,Inclusion metrics,share,0.28,0.31,0.34,Verified,Population share renters (CSO Census tenure)
+sh_nopark,Population share: no off-street parking,Inclusion metrics,share,0.22,0.3,0.42,Assumption,Population share no off-street parking
+sh_digex,Population share: digitally excluded,Inclusion metrics,share,0.05,0.1,0.17,Assumption,Population share digitally excluded
+Peak_MW,Annual peak demand (ROI),Value translation,MW,5916,6101,6500,Verified,Annual peak demand ROI (low and central from Winter Outlook 26/27; high is an assumption)
+DD_GWh,Dispatch-down by type (curtailment constraint surplus),Value translation,GWh,655,1636,2317,Verified,Annual dispatch-down in GWh (2025 measured 12.0% all-island; FNA 2030 modelled 13.32%)
+EF_CO2,Emissions factor for avoided CO2,Value translation,gCO2/kWh,178.5,197.9,380,Assumption,Emissions factor for avoided CO2
+N_events,Simulated events per scenario,Monte Carlo,events,5000,10000,10000,Assumption,Simulated events per scenario (5000-10000; central 10000 = 200 portfolios x 50 events)
+kW_scale,Per-household delivery of passive default enrolees vs active opt-in,Sensitivity,ratio,0.3,0.4,0.5,Assumption,Per-household delivery of passive default enrolees vs active opt-in
+K_events,Events per season used to spread fatigue,Sensitivity,events,10,20,40,Assumption,Events per season used to spread fatigue
+elig_C,Share of EV owners with a feasible route in scenario C,Inclusion,share,0.9,0.95,1.0,Assumption,Share of EV owners with a feasible route in scenario C
+event_hours_peak,Duration of peak-reduction event,Event definition,hours,1.5,2.0,3.0,Assumption,Duration of peak-reduction event (replaced by T19 windows when --windows is supplied)
+event_hours_surplus,Duration of surplus-absorption event,Event definition,hours,2.0,3.0,6.0,Assumption,Duration of surplus-absorption event (replaced by T19 windows when --windows is supplied)
