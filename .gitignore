@@ -9,7 +9,7 @@ venv/
 
 # Generated files
 *.tmp
-src/data/processed/eirgrid_wide.csv
+
 figures/
 outputs/
 results_*/
