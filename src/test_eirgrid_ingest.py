@@ -141,6 +141,34 @@ class FetchAndReportTests(BaseCase):
     def test_report_with_no_data_returns_nonzero(self):
         self.assertEqual(ing.main(["report"]), 1)
 
+    def test_default_source_tz_and_script_anchored_paths(self):
+        orig_raw, orig_out, _, _, orig_tz = self._orig
+        self.assertEqual(orig_tz, "Europe/Dublin")
+        self.assertTrue(orig_raw.is_absolute())
+        self.assertTrue(orig_out.is_absolute())
+        self.assertEqual(orig_raw.parent.parent.parent, Path(ing.__file__).resolve().parent)
+
+    def test_report_counts_blank_value_cells(self):
+        real = ing.fetch_json
+
+        def with_blanks(path, **kw):
+            payload = real(path, **kw)
+            if path == "/api/co2":
+                for pt in payload["series"]["ROI"][:24]:  # 24 / 96 = 25.0% blank
+                    pt["value"] = None
+            return payload
+
+        ing.fetch_json = with_blanks
+        ing.main(["fetch", "--areas", "co2"])
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(ing.main(["report"]), 0)
+        line = next(l for l in buf.getvalue().splitlines() if l.startswith("co2") and " ROI" in l)
+        self.assertIn("0.0%", line)   # all timestamps exist
+        self.assertIn("25.0%", line)  # 25% of values are blank
+
 
 class NoPandasTests(BaseCase):
     """Simulate the blocked-pandas situation: fetch and report must still work."""
@@ -187,6 +215,28 @@ class BuildTests(BaseCase):
         ing.main(["fetch"])
         self.assertEqual(ing.main(["build"]), 0)
         self.assertTrue((ing.OUT_DIR / "eirgrid_wide.csv").exists())
+
+    def test_snsp_ffill30_does_not_bridge_multihour_gap_and_solar_clipped(self):
+        real = ing.fetch_json
+
+        def modified(path, **kw):
+            payload = real(path, **kw)
+            if path == "/api/solar":
+                payload["series"]["ROI"][0]["actual"] = -25.0
+            if path == "/api/snsp":
+                # Remove two 30-minute readings to create a 1-hour gap.
+                payload["series"]["ALL"] = [p for i, p in enumerate(payload["series"]["ALL"]) if i not in (2, 3)]
+            return payload
+
+        ing.fetch_json = modified
+        ing.main(["fetch", "--areas", "solar", "snsp"])
+        wide = ing.build_wide(pd)
+        self.assertAlmostEqual(wide["solar_actual_ROI"].iloc[0], -25.0)
+        self.assertAlmostEqual(wide["solar_actual_clipped_ROI"].iloc[0], 0.0)
+        # The :15 row gets carried forward from :00, while the missing 1-hour gap stays NaN.
+        self.assertTrue(bool(wide["snsp_pct_ALL_is_ffill"].iloc[1]))
+        self.assertAlmostEqual(wide["snsp_pct_ALL_ffill30"].iloc[1], 60.0)
+        self.assertTrue(pd.isna(wide["snsp_pct_ALL_ffill30"].iloc[5]))
 
 
 if __name__ == "__main__":
