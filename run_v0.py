@@ -61,8 +61,6 @@ def main(argv=None) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     kw = dict(portfolios=args.portfolios, events=args.events, seed=args.seed, windows=args.windows)
-    if args.windows:
-        kw["windows"] = args.windows
 
     print("=" * 78)
     print("v0 MODEL: PLACEHOLDER-GRADE OUTPUT. Not for the report until parameters are verified.")
@@ -84,12 +82,12 @@ def main(argv=None) -> int:
     # console table: central portfolio size, correlated responses
     N0 = int(round(ps.get("N")))
     print(f"\nPortfolio N = {N0:,}; correlated responses (sigma = {ps.get('sigma'):g}); P90 = 10th percentile\n")
-    print(f"{'event':<9}{'scen':<10}{'headline MW':>12}{'expected MW':>13}{'P90 MW':>9}{'ratio':>8}{'exp.ratio':>11}{'firmness':>10}")
+    print(f"{'event':<18}{'scen':<10}{'headline MW':>12}{'expected MW':>13}{'P90 MW':>9}{'ratio':>8}{'exp.ratio':>11}{'firmness':>10}")
     for event in EVENTS:
         for scen in args.scenarios:
             r = run_scenario(ps, scen, event, N=N0, **kw)
             s = r.summary
-            print(f"{event:<9}{scen:<10}{s['headline_mw']:>12.2f}{s['expected_mw']:>13.3f}{s['dependable_p90_mw']:>9.3f}"
+            print(f"{event:<18}{scen:<10}{s['headline_mw']:>12.2f}{s['expected_mw']:>13.3f}{s['dependable_p90_mw']:>9.3f}"
                   f"{s['reliability_ratio']:>8.1%}{s['expected_ratio']:>11.1%}{s['firmness']:>10.1%}")
 
     # sensitivity for scenario B (or the first requested), both events
@@ -103,7 +101,7 @@ def main(argv=None) -> int:
         w.writeheader()
         w.writerows(sens)
 
-    verified, unchecked, defaults = evidence_summary(ps, args.scenarios)
+    verified, unchecked, defaults = evidence_summary(ps, args.scenarios, windows=args.windows)
     print(f"\nParameters used: {len(verified)} verified, {len(unchecked)} unchecked, {len(defaults)} CODE DEFAULTS")
     if unchecked:
         print("  unchecked :", ", ".join(unchecked))
@@ -122,9 +120,10 @@ def main(argv=None) -> int:
             print("matplotlib not available, tables only.")
             return 0
 
-        # Fig 1: distribution, focus scenario, both events, independent vs correlated
-        fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-        for ax, event in zip(axes, EVENTS):
+        n_ev = len(EVENTS)
+        # Fig 1: distribution, focus scenario, all events, independent vs correlated
+        fig, axes = plt.subplots(1, n_ev, figsize=(5.5 * n_ev, 4))
+        for ax, event in zip(np.atleast_1d(axes), EVENTS):
             for label, sigma, colour in (("independent", 0.0, "#1f77b4"), ("correlated", None, "#d62728")):
                 r = run_scenario(ps, focus, event, N=N0, sigma=sigma, **kw)
                 ax.hist(r.delivered_mw, bins=40, alpha=0.5, color=colour, label=label)
@@ -143,8 +142,8 @@ def main(argv=None) -> int:
 
         # Fig 2: ratio vs N
         Ns = sorted(set(args.Ns + [N0]))
-        fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-        for ax, event in zip(axes, EVENTS):
+        fig, axes = plt.subplots(1, n_ev, figsize=(5.5 * n_ev, 4))
+        for ax, event in zip(np.atleast_1d(axes), EVENTS):
             for label, sigma, ls in (("independent", 0.0, "-"), ("correlated", None, "--")):
                 ys = [run_scenario(ps, focus, event, N=n, sigma=sigma, **kw).summary["reliability_ratio"] for n in Ns]
                 ax.plot(Ns, ys, ls, marker="o", label=label)
@@ -159,8 +158,8 @@ def main(argv=None) -> int:
         plt.close(fig)
 
         # Fig 3: scenario comparison
-        fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-        for ax, event in zip(axes, EVENTS):
+        fig, axes = plt.subplots(1, n_ev, figsize=(5.5 * n_ev, 4))
+        for ax, event in zip(np.atleast_1d(axes), EVENTS):
             vals = [run_scenario(ps, s, event, N=N0, **kw).summary["reliability_ratio"] for s in args.scenarios]
             ax.bar(args.scenarios, vals, color="#4c78a8")
             ax.set_title(f"{event} event")
@@ -171,8 +170,8 @@ def main(argv=None) -> int:
         plt.close(fig)
 
         # Fig 4: tornado
-        fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
-        for ax, event in zip(axes, EVENTS):
+        fig, axes = plt.subplots(1, n_ev, figsize=(5.5 * n_ev, 4.5))
+        for ax, event in zip(np.atleast_1d(axes), EVENTS):
             data = [r for r in sens if r["event"] == event][:8][::-1]
             base = data[0]["base"]
             for i, r in enumerate(data):

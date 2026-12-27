@@ -46,6 +46,7 @@ apply_technical().
 from __future__ import annotations
 
 import csv
+import warnings
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -193,23 +194,31 @@ def run_scenario(
     scale = v(sc["scale"]) if sc["scale"] else 1.0
 
     # T19: if windows are supplied, filter to this event type and draw one per event.
-    # The drawn window's duration drives the energy limit; the register's
-    # event_hours_* is ignored when windows are in use.
+    # If the archive only covers part of the year (for example autumn/winter, with no
+    # midday solar windows yet), warn and fall back to the register duration placeholder
+    # instead of failing the whole multi-event run.
     win_list: list[Window] | None = None
     idx = None
+    hours_draw = None
     if windows is not None:
         ws = load_windows(windows) if isinstance(windows, (str, Path)) else list(windows)
+        if not ws:
+            raise ValueError("No valid event windows loaded from the supplied windows source.")
         win_list = [w for w in ws if w.type == event]
-        if not win_list:
-            raise ValueError(f"No windows of type {event!r} in the supplied windows "
-                             f"({len(ws)} loaded). Check events.py output or pass windows=None.")
-        win_hours = np.array([w.hours for w in win_list])
-        idx = rng.integers(0, len(win_list), size=(portfolios, events))
-        hours_draw = win_hours[idx]                  # shape (portfolios, events)
-        hours = float(hours_draw.mean())             # headline energy limit uses the mean
+        if win_list:
+            win_hours = np.array([w.hours for w in win_list])
+            idx = rng.integers(0, len(win_list), size=(portfolios, events))
+            hours_draw = win_hours[idx]              # shape (portfolios, events)
+            hours = float(hours_draw.mean())         # headline energy limit uses the mean
+        else:
+            warnings.warn(
+                f"No windows of type {event!r} in supplied windows ({len(ws)} loaded); "
+                f"falling back to register duration {ev['hours']}."
+            )
+            win_list = None
+            hours = v(ev["hours"])
     else:
         hours = v(ev["hours"])
-        hours_draw = None
 
     # Energy limit: an EV cannot deliver more than it holds. With windows, the limit
     # is per-event (long surplus blocks are energy-limited, short peak events are not).

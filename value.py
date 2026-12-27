@@ -59,8 +59,11 @@ def peak_value(ps: ParamSet, dependable_mw: dict[str, float], case: str = "centr
     return rows
 
 
+SURPLUS_EVENTS = [e for e in EVENTS if e.startswith("surplus")]
+
+
 def surplus_value(ps: ParamSet, dependable_mw: dict[str, float], hours_surplus: float,
-                  case: str = "central") -> list[dict]:
+                  case: str = "central", event: str = "surplus_overnight") -> list[dict]:
     """Dependable surplus absorption in GWh over the event window, as a share of
     annual dispatch-down (DD_GWh)."""
     dd = ps.get("DD_GWh", case)  # GWh
@@ -68,6 +71,7 @@ def surplus_value(ps: ParamSet, dependable_mw: dict[str, float], hours_surplus: 
     for scen, mw in dependable_mw.items():
         gwh_per_event = mw * hours_surplus / 1000.0  # MW x h / 1000 = GWh
         rows.append({
+            "event": event,
             "scenario": scen,
             "dependable_mw": round(mw, 3),
             "event_hours": round(hours_surplus, 2),
@@ -87,6 +91,7 @@ def co2_value(ps: ParamSet, gwh_rows: list[dict], case: str = "central") -> list
         # GWh -> kWh: x1e6; g -> t: /1e6; so GWh x EF(g/kWh) = tonnes
         tonnes = r["gwh_per_event"] * 1e6 * ef / 1e6  # = GWh * EF
         rows.append({
+            "event": r.get("event", "surplus_overnight"),
             "scenario": r["scenario"],
             "gwh_per_event": r["gwh_per_event"],
             "ef_gco2_per_kwh": round(ef, 1),
@@ -126,38 +131,40 @@ def main(argv=None) -> int:
     print("T25 value: v0 PLACEHOLDER-GRADE OUTPUT until the register is verified")
     print("=" * 78)
 
-    # Dependable MW for the chosen scenario, both events
+    # Dependable MW for the chosen scenario across all events
     res = _dependable_by_event(ps, args.scenario, None, **kw)
     dep_peak = res["peak"]["dependable_p90_mw"]
-    dep_surplus = res["surplus"]["dependable_p90_mw"]
 
-    # event duration: use the register central (or the mean of the windows if supplied)
-    hours_surplus = ps.get("event_hours_surplus")
+    loaded_ws = []
     if args.windows:
-        # use the mean surplus window length if the caller supplied windows
         from simulate import load_windows
-        ws = [w for w in load_windows(args.windows) if w.type == "surplus"]
-        if ws:
-            hours_surplus = sum(w.hours for w in ws) / len(ws)
+        loaded_ws = load_windows(args.windows)
 
     peak_rows = peak_value(ps, {args.scenario: dep_peak})
-    surplus_rows = surplus_value(ps, {args.scenario: dep_surplus}, hours_surplus)
+    surplus_rows: list[dict] = []
+    for ev_type in SURPLUS_EVENTS:
+        dep_ev = res[ev_type]["dependable_p90_mw"]
+        ev_ws = [w for w in loaded_ws if w.type == ev_type]
+        hours_ev = (sum(w.hours for w in ev_ws) / len(ev_ws)) if ev_ws else ps.get("event_hours_surplus")
+        surplus_rows.extend(surplus_value(ps, {args.scenario: dep_ev}, hours_ev, event=ev_type))
     co2_rows = co2_value(ps, surplus_rows)
 
     write_csv(peak_rows, out / "peak_value.csv")
     write_csv(surplus_rows, out / "surplus_value.csv")
     write_csv(co2_rows, out / "co2_value.csv")
 
-    print(f"\nScenario {args.scenario}: dependable peak {dep_peak:.2f} MW, "
-          f"dependable surplus {dep_surplus:.2f} MW\n")
+    surplus_summary = ", ".join(
+        f"{ev} {res[ev]['dependable_p90_mw']:.2f} MW" for ev in SURPLUS_EVENTS
+    )
+    print(f"\nScenario {args.scenario}: dependable peak {dep_peak:.2f} MW, {surplus_summary}\n")
     for r in peak_rows:
         print(f"  peak: {r['dependable_mw']:.2f} MW = {r['share_of_peak_pct']:.3f}% of "
               f"Peak_MW ({r['peak_mw']:.0f} MW)")
     for r in surplus_rows:
-        print(f"  surplus: {r['dependable_mw']:.2f} MW x {r['event_hours']:.1f} h = "
+        print(f"  {r['event']}: {r['dependable_mw']:.2f} MW x {r['event_hours']:.1f} h = "
               f"{r['gwh_per_event']:.3f} GWh = {r['share_of_dd_pct']:.3f}% of DD_GWh ({r['dd_gwh']:.0f} GWh)")
     for r in co2_rows:
-        print(f"  CO2: {r['gwh_per_event']:.3f} GWh x {r['ef_gco2_per_kwh']:.1f} g/kWh = "
+        print(f"  CO2 ({r['event']}): {r['gwh_per_event']:.3f} GWh x {r['ef_gco2_per_kwh']:.1f} g/kWh = "
               f"{r['co2_tonnes_per_event']:.0f} t CO2 per event")
 
     print(f"\nTables written to {out}/")

@@ -10,8 +10,10 @@ venv/
 # Generated files
 *.tmp
 src/data/processed/eirgrid_wide.csv
+src/data/processed/event_windows.csv
 figures/
 outputs/
+results_*/
 
 # OS and editor files
 .DS_Store

@@ -15,25 +15,24 @@ PEAK REDUCTION (evening):
     evening peak is the maximum of a 2-hour rolling mean of demand between
     16:00 and 20:00 local time. One window per qualifying day.
 
-SURPLUS ABSORPTION — OVERNIGHT (windy night):
-    Any day where the overnight (02:00-06:00 local) mean wind exceeds
-    WIND_THRESHOLD_MW and the overnight mean SNSP is below SNSP_THRESHOLD_PCT.
+SURPLUS ABSORPTION - OVERNIGHT (windy night):
+    Any day where the overnight (02:00-06:00 local) mean wind is at least
+    WIND_THRESHOLD_MW and the overnight mean SNSP is at least SNSP_THRESHOLD_PCT.
     Window = 02:00-06:00 local on that day (4 hours).
 
-SURPLUS ABSORPTION — MIDDAY (solar/wind surplus in the solar season):
+SURPLUS ABSORPTION - MIDDAY (solar/wind surplus in the solar season):
     April-September, any day where the midday (11:00-15:00 local) mean combined
     renewable output (wind + solar, if a solar column exists; otherwise wind
-    only) exceeds MIDDAY_RENEWABLE_MW and the midday mean SNSP is below
+    only) is at least MIDDAY_RENEWABLE_MW and the midday mean SNSP is at least
     MIDDAY_SNSP_THRESHOLD_PCT. Window = 11:00-15:00 local on that day (4 hours).
     This captures the April curtailment peak around 13:00-14:00 identified in
     the FNA (FNA-1, Executive Summary p. 83).
 
-TIMEZONE: the archive is UTC (confirm in T08). Window boundaries are defined
-in LOCAL time (Europe/Dublin); Ireland is GMT (UTC+0) in winter and IST
-(UTC+1) from late March to late October. _local_offset_hours approximates
-this as April-September = IST (sufficient for the midday rule's months; the
-peak rule is Nov-Feb = GMT). T08 confirms the archive's timezone; if it is
-local rather than UTC, set ARCHIVE_TZ = "local".
+TIMEZONE: `eirgrid_ingest.py build` writes timezone-aware UTC timestamps in
+`t_utc`. Window boundaries are evaluated in exact `Europe/Dublin` local time
+using `zoneinfo.ZoneInfo`, which handles GMT/IST transitions cleanly. If naive
+timestamps are passed directly, `ARCHIVE_TZ` ("local" or "utc") controls how
+they are localised.
 
 THRESHOLDS are parameters (defaults below); the rule string records the value
 used for every window.
@@ -45,10 +44,13 @@ from dataclasses import dataclass, asdict
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
+from zoneinfo import ZoneInfo
 
 # --- configuration ---------------------------------------------------------
 
-ARCHIVE_TZ = "utc"          # "utc" or "local"; confirm in T08
+DUBLIN_TZ = ZoneInfo("Europe/Dublin")
+ARCHIVE_TZ = "local"        # used only for naive timestamps ("local" or "utc")
+DEFAULT_REGION = "ROI"      # ROI, ALL, or NI when loading eirgrid_wide.csv
 
 PEAK_START_LOCAL = time(16, 0)
 PEAK_END_LOCAL = time(20, 0)
@@ -87,30 +89,28 @@ class EventWindow:
 
 # --- timezone helpers --------------------------------------------------------
 
-def _local_offset_hours(d: date) -> int:
-    """Ireland is GMT (UTC+0) in winter and IST (UTC+1) from the last Sunday
-    in March to the last Sunday in October. Approximate: April-Sept is IST."""
-    return 1 if d.month in (4, 5, 6, 7, 8, 9) else 0
-
-
 def _to_utc(ts: datetime) -> datetime:
     if ts.tzinfo is not None:
         return ts.astimezone(timezone.utc)
-    if ARCHIVE_TZ == "utc":
-        return ts.replace(tzinfo=timezone.utc)
+    if ARCHIVE_TZ == "local":
+        return ts.replace(tzinfo=DUBLIN_TZ).astimezone(timezone.utc)
     return ts.replace(tzinfo=timezone.utc)
 
 
+def _local_dt(ts_utc: datetime) -> datetime:
+    return ts_utc.astimezone(DUBLIN_TZ)
+
+
 def _local_date(ts_utc: datetime) -> date:
-    return (ts_utc + timedelta(hours=_local_offset_hours(ts_utc.date()))).date()
+    return _local_dt(ts_utc).date()
 
 
 def _local_time(ts_utc: datetime) -> time:
-    return (ts_utc + timedelta(hours=_local_offset_hours(ts_utc.date()))).time()
+    return _local_dt(ts_utc).time()
 
 
 def _local_to_utc(d: date, t: time) -> datetime:
-    return (datetime.combine(d, t) - timedelta(hours=_local_offset_hours(d))).replace(tzinfo=timezone.utc)
+    return datetime.combine(d, t, tzinfo=DUBLIN_TZ).astimezone(timezone.utc)
 
 
 # --- loading ---------------------------------------------------------------
@@ -129,7 +129,7 @@ def _to_dt(s) -> datetime:
     return datetime.fromisoformat(s)
 
 
-def load_rows(source) -> list[dict]:
+def load_rows(source, region: str = DEFAULT_REGION) -> list[dict]:
     if isinstance(source, (str, Path)):
         with Path(source).open(newline="", encoding="utf-8-sig") as fh:
             rows = list(csv.DictReader(fh))
@@ -138,28 +138,40 @@ def load_rows(source) -> list[dict]:
     if not rows:
         return []
     norm = {k.lower().strip(): k for k in rows[0]}
+    reg = region.lower().strip()
+
     def pick(*names):
         for n in names:
             if n in norm:
                 return norm[n]
         return None
-    c_ts = pick("timestamp", "time", "datetime", "ts")
-    c_dem = pick("demand_mw", "demand", "system_demand_mw")
-    c_wind = pick("wind_mw", "wind", "wind_generation_mw")
-    c_solar = pick("solar_mw", "solar", "solar_generation_mw")
-    c_snsp = pick("snsp_pct", "snsp", "snsp_percent")
+
+    c_ts = pick("t_utc", "timestamp", "time", "datetime", "ts")
+    c_dem = pick(f"demand_{reg}", "demand_mw", "demand", "system_demand_mw", "demand_roi", "demand_all")
+    c_wind = pick(f"wind_actual_{reg}", "wind_mw", "wind", "wind_generation_mw", "wind_actual_roi", "wind_actual_all")
+    c_solar = pick(
+        f"solar_actual_clipped_{reg}",
+        f"solar_actual_{reg}",
+        "solar_mw",
+        "solar",
+        "solar_generation_mw",
+        "solar_actual_clipped_roi",
+        "solar_actual_roi",
+    )
+    c_snsp = pick("snsp_pct_all_ffill30", "snsp_pct_all", "snsp_pct", "snsp", "snsp_percent")
     if c_ts is None or c_dem is None:
-        raise ValueError("events.py: need a timestamp column and a demand_mw column")
+        raise ValueError("events.py: need a timestamp column (e.g. t_utc) and a demand column (e.g. demand_ROI)")
     out = []
     for r in rows:
+        solar_raw = float(r[c_solar]) if c_solar and r.get(c_solar) not in (None, "") else None
         out.append({
             "ts": _to_dt(r[c_ts]),
             "demand": float(r[c_dem]) if r.get(c_dem) not in (None, "") else None,
             "wind": float(r[c_wind]) if c_wind and r.get(c_wind) not in (None, "") else None,
-            "solar": float(r[c_solar]) if c_solar and r.get(c_solar) not in (None, "") else None,
+            "solar": max(0.0, solar_raw) if solar_raw is not None else None,
             "snsp": float(r[c_snsp]) if c_snsp and r.get(c_snsp) not in (None, "") else None,
         })
-    out.sort(key=lambda x: x["ts"])
+    out.sort(key=lambda x: _to_utc(x["ts"]))
     return out
 
 
@@ -206,8 +218,12 @@ def find_peak_windows(rows: Sequence[dict]) -> list[EventWindow]:
     return windows
 
 
-def find_surplus_windows(rows: Sequence[dict]) -> list[EventWindow]:
-    """Overnight surplus (02:00-06:00 local) on windy, low-SNSP nights."""
+def find_surplus_windows(
+    rows: Sequence[dict],
+    wind_threshold_mw: float = WIND_THRESHOLD_MW,
+    snsp_threshold_pct: float = SNSP_THRESHOLD_PCT,
+) -> list[EventWindow]:
+    """Overnight surplus (02:00-06:00 local) on windy, high-SNSP nights."""
     by_day: dict[date, list[dict]] = {}
     for r in rows:
         t = _to_utc(r["ts"])
@@ -222,15 +238,15 @@ def find_surplus_windows(rows: Sequence[dict]) -> list[EventWindow]:
             continue
         mean_wind = sum(winds) / len(winds)
         mean_snsp = (sum(snsps) / len(snsps)) if snsps else None
-        ok_wind = mean_wind >= WIND_THRESHOLD_MW
-        ok_snsp = (mean_snsp is not None and mean_snsp <= SNSP_THRESHOLD_PCT)
+        ok_wind = mean_wind >= wind_threshold_mw
+        ok_snsp = (mean_snsp is not None and mean_snsp >= snsp_threshold_pct)
         if snsps:
             qualifies = ok_wind and ok_snsp
-            why = (f"mean wind {mean_wind:.0f} MW (>= {WIND_THRESHOLD_MW:.0f}), "
-                   f"mean SNSP {mean_snsp:.1f}% (<= {SNSP_THRESHOLD_PCT:.1f}%)")
+            why = (f"mean wind {mean_wind:.0f} MW (>= {wind_threshold_mw:.0f}), "
+                   f"mean SNSP {mean_snsp:.1f}% (>= {snsp_threshold_pct:.1f}%)")
         else:
             qualifies = ok_wind
-            why = (f"mean wind {mean_wind:.0f} MW (>= {WIND_THRESHOLD_MW:.0f}); "
+            why = (f"mean wind {mean_wind:.0f} MW (>= {wind_threshold_mw:.0f}); "
                    f"no SNSP column, wind-only rule")
         if not qualifies:
             continue
@@ -243,7 +259,11 @@ def find_surplus_windows(rows: Sequence[dict]) -> list[EventWindow]:
     return windows
 
 
-def find_midday_windows(rows: Sequence[dict]) -> list[EventWindow]:
+def find_midday_windows(
+    rows: Sequence[dict],
+    renewable_threshold_mw: float = MIDDAY_RENEWABLE_MW,
+    snsp_threshold_pct: float = MIDDAY_SNSP_THRESHOLD_PCT,
+) -> list[EventWindow]:
     """Midday surplus (11:00-15:00 local) in the solar season (Apr-Sept).
     Uses wind + solar if a solar column exists, else wind only (rule says so)."""
     by_day: dict[date, list[dict]] = {}
@@ -265,15 +285,15 @@ def find_midday_windows(rows: Sequence[dict]) -> list[EventWindow]:
         mean_solar = (sum(solars) / len(solars)) if solars else 0.0
         mean_ren = mean_wind + mean_solar
         mean_snsp = (sum(snsps) / len(snsps)) if snsps else None
-        ok_ren = mean_ren >= MIDDAY_RENEWABLE_MW
-        ok_snsp = (mean_snsp is not None and mean_snsp <= MIDDAY_SNSP_THRESHOLD_PCT)
+        ok_ren = mean_ren >= renewable_threshold_mw
+        ok_snsp = (mean_snsp is not None and mean_snsp >= snsp_threshold_pct)
         if snsps:
             qualifies = ok_ren and ok_snsp
-            why = (f"mean wind+solar {mean_ren:.0f} MW (>= {MIDDAY_RENEWABLE_MW:.0f}), "
-                   f"mean SNSP {mean_snsp:.1f}% (<= {MIDDAY_SNSP_THRESHOLD_PCT:.1f}%)")
+            why = (f"mean wind+solar {mean_ren:.0f} MW (>= {renewable_threshold_mw:.0f}), "
+                   f"mean SNSP {mean_snsp:.1f}% (>= {snsp_threshold_pct:.1f}%)")
         else:
             qualifies = ok_ren
-            why = (f"mean wind+solar {mean_ren:.0f} MW (>= {MIDDAY_RENEWABLE_MW:.0f}); "
+            why = (f"mean wind+solar {mean_ren:.0f} MW (>= {renewable_threshold_mw:.0f}); "
                    f"no SNSP column, renewable-only rule")
         if not qualifies:
             continue
@@ -285,21 +305,30 @@ def find_midday_windows(rows: Sequence[dict]) -> list[EventWindow]:
     return windows
 
 
-def define_windows(source, types=("peak", "surplus_overnight", "surplus_midday")) -> list[EventWindow]:
-    rows = load_rows(source)
+def define_windows(
+    source,
+    types=("peak", "surplus_overnight", "surplus_midday"),
+    region: str = DEFAULT_REGION,
+    wind_threshold_mw: float = WIND_THRESHOLD_MW,
+    snsp_threshold_pct: float = SNSP_THRESHOLD_PCT,
+    midday_renewable_mw: float = MIDDAY_RENEWABLE_MW,
+    midday_snsp_pct: float = MIDDAY_SNSP_THRESHOLD_PCT,
+) -> list[EventWindow]:
+    rows = load_rows(source, region=region)
     out: list[EventWindow] = []
     if "peak" in types:
         out += find_peak_windows(rows)
     if "surplus_overnight" in types:
-        out += find_surplus_windows(rows)
+        out += find_surplus_windows(rows, wind_threshold_mw=wind_threshold_mw, snsp_threshold_pct=snsp_threshold_pct)
     if "surplus_midday" in types:
-        out += find_midday_windows(rows)
+        out += find_midday_windows(rows, renewable_threshold_mw=midday_renewable_mw, snsp_threshold_pct=midday_snsp_pct)
     out.sort(key=lambda w: w.start)
     return out
 
 
 def write_windows(windows: Iterable[EventWindow], path: str | Path) -> None:
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     rows = [w.as_dict() for w in windows]
     if not rows:
         path.write_text("start,end,type,rule\n")
@@ -314,15 +343,26 @@ if __name__ == "__main__":
     import argparse
     from collections import Counter
     ap = argparse.ArgumentParser(description="Define event windows from eirgrid_wide.csv")
-    ap.add_argument("--archive", default="data/processed/eirgrid_wide.csv")
-    ap.add_argument("--out", default="data/processed/event_windows.csv")
+    ap.add_argument("--archive", default="src/data/processed/eirgrid_wide.csv")
+    ap.add_argument("--out", default="src/data/processed/event_windows.csv")
+    ap.add_argument("--region", default=DEFAULT_REGION, choices=["ROI", "ALL", "NI"])
+    ap.add_argument("--wind-threshold", type=float, default=WIND_THRESHOLD_MW)
+    ap.add_argument("--snsp-threshold", type=float, default=SNSP_THRESHOLD_PCT)
     ap.add_argument("--types", nargs="+", default=["peak", "surplus_overnight", "surplus_midday"],
                     choices=["peak", "surplus_overnight", "surplus_midday"])
     args = ap.parse_args()
-    ws = define_windows(args.archive, tuple(args.types))
+    ws = define_windows(
+        args.archive,
+        tuple(args.types),
+        region=args.region,
+        wind_threshold_mw=args.wind_threshold,
+        snsp_threshold_pct=args.snsp_threshold,
+        midday_snsp_pct=args.snsp_threshold,
+    )
     write_windows(ws, args.out)
     c = Counter(w.type for w in ws)
-    print(f"Wrote {len(ws)} windows ({', '.join(f'{k}={v}' for k, v in sorted(c.items()))}) to {args.out}")
+    counts = ", ".join(f"{k}={v}" for k, v in sorted(c.items())) or "none"
+    print(f"Wrote {len(ws)} windows ({counts}) for region={args.region} to {args.out}")
     for w in ws[:3]:
         print(" ", w.type, w.start.isoformat(), "->", w.end.isoformat())
         print("    rule:", w.rule)

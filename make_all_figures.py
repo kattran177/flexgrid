@@ -32,7 +32,7 @@ import numpy as np
 from params import load_params
 from simulate import EVENTS, SCENARIOS, run_scenario, tornado
 from scenarios import portfolio_sweep, scenario_compare, inclusion_metrics, SWEEP_NS
-from value import peak_value, surplus_value, co2_value
+from value import SURPLUS_EVENTS, peak_value, surplus_value, co2_value
 
 SEED = 1
 PORTFOLIOS = 200
@@ -87,16 +87,18 @@ def main(argv=None) -> int:
                          "base": round(r["base"], 5), "swing": round(r["swing"], 5)})
     _write(sens, tables / "sensitivity.csv")
 
-    # value (focus scenario)
+    # value (focus scenario, peak plus each surplus event)
     res = {e: run_scenario(ps, args.focus, e, N=N0, **kw).summary for e in EVENTS}
     peak_rows = peak_value(ps, {args.focus: res["peak"]["dependable_p90_mw"]})
-    hours_surplus = ps.get("event_hours_surplus")
+    loaded_ws = []
     if args.windows:
         from simulate import load_windows
-        ws = [w for w in load_windows(args.windows) if w.type == "surplus"]
-        if ws:
-            hours_surplus = sum(w.hours for w in ws) / len(ws)
-    surplus_rows = surplus_value(ps, {args.focus: res["surplus"]["dependable_p90_mw"]}, hours_surplus)
+        loaded_ws = load_windows(args.windows)
+    surplus_rows: list[dict] = []
+    for ev_type in SURPLUS_EVENTS:
+        ev_ws = [w for w in loaded_ws if w.type == ev_type]
+        hours_ev = (sum(w.hours for w in ev_ws) / len(ev_ws)) if ev_ws else ps.get("event_hours_surplus")
+        surplus_rows.extend(surplus_value(ps, {args.focus: res[ev_type]["dependable_p90_mw"]}, hours_ev, event=ev_type))
     co2_rows = co2_value(ps, surplus_rows)
     _write(peak_rows, tables / "peak_value.csv")
     _write(surplus_rows, tables / "surplus_value.csv")
@@ -186,9 +188,10 @@ def main(argv=None) -> int:
     fig, axes = plt.subplots(1, 3, figsize=(13, 3.5))
     axes[0].bar([args.focus], [peak_rows[0]["share_of_peak_pct"]], color="#4c78a8")
     axes[0].set_title("peak: share of Peak_MW")
-    axes[1].bar([args.focus], [surplus_rows[0]["share_of_dd_pct"]], color="#4c78a8")
+    ev_labels = [r["event"].replace("surplus_", "") for r in surplus_rows]
+    axes[1].bar(ev_labels, [r["share_of_dd_pct"] for r in surplus_rows], color="#4c78a8")
     axes[1].set_title("surplus: share of DD_GWh per event")
-    axes[2].bar([args.focus], [co2_rows[0]["co2_tonnes_per_event"]], color="#4c78a8")
+    axes[2].bar(ev_labels, [r["co2_tonnes_per_event"] for r in co2_rows], color="#4c78a8")
     axes[2].set_title("CO2: tonnes per event")
     for ax in axes:
         ax.tick_params(axis="x", rotation=0)

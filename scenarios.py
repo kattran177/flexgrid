@@ -142,9 +142,9 @@ def main(argv=None) -> int:
 
     N0 = args.N if args.N is not None else int(round(ps.get("N")))
     print(f"\nScenario comparison at N = {N0:,} (correlated responses)\n")
-    print(f"{'event':<9}{'scen':<10}{'P90 MW':>9}{'ratio':>8}{'firmness':>10}")
+    print(f"{'event':<18}{'scen':<10}{'P90 MW':>9}{'ratio':>8}{'firmness':>10}")
     for r in comp:
-        print(f"{r['event']:<9}{r['scenario']:<10}{r['dependable_p90_mw']:>9.3f}"
+        print(f"{r['event']:<18}{r['scenario']:<10}{r['dependable_p90_mw']:>9.3f}"
               f"{r['reliability_ratio']:>8.1%}{r['firmness']:>10.1%}")
 
     print("\nInclusion (eligible share of EV-owning population):")
