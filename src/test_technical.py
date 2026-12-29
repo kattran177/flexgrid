@@ -1,5 +1,5 @@
 """
-Offline unit and sanity tests for src/technical.py (T23, Step A).
+Offline unit and sanity tests for src/technical.py (T23, Steps A and B).
 
 Run from repo root:
     .venv/bin/python -m unittest discover -s src -p "test_*.py" -v
@@ -107,6 +107,67 @@ class TechnicalFaultTests(unittest.TestCase):
             self.assertNotIn("p_online", cfg.defaults_used)
             self.assertIn("p_cloud_outage", cfg.defaults_used)
             self.assertIn("local_failsafe_base", cfg.defaults_used)
+
+
+class TechnicalReboundTests(unittest.TestCase):
+    def test_zero_shed_gives_flat_profile_and_zero_ramp(self):
+        prof = tech.simulate_rebound_profile(baseline_ev_mw=30.0, shed_mw=0.0, stagger_window_min=0)
+        np.testing.assert_allclose(prof.load_mw, 30.0)
+        self.assertEqual(prof.overshoot_mw, 0.0)
+        self.assertEqual(prof.max_ramp_mw_per_min, 0.0)
+
+    def test_staggered_restart_cuts_ramp_and_shaves_peak_monotonically(self):
+        profiles = tech.compare_rebound_windows(
+            baseline_ev_mw=30.0, shed_mw=18.0, windows=(0, 10, 30, 60, 120), payback_duration_min=45
+        )
+        for prev, curr in zip(profiles, profiles[1:]):
+            self.assertLessEqual(curr.peak_mw, prev.peak_mw + 1e-9)
+            self.assertLessEqual(curr.overshoot_mw, prev.overshoot_mw + 1e-9)
+            self.assertLessEqual(curr.max_ramp_mw_per_min, prev.max_ramp_mw_per_min + 1e-9)
+            self.assertLessEqual(curr.max_ramp_mw_per_10min, prev.max_ramp_mw_per_10min + 1e-9)
+
+        # W = 10 min should cut the 1-minute ramp rate by exactly 10x vs W = 0.
+        self.assertAlmostEqual(profiles[1].max_ramp_mw_per_min * 10.0, profiles[0].max_ramp_mw_per_min, places=6)
+        # W = 60 and W = 120 (> payback 45 min) must strictly reduce the secondary rebound peak.
+        self.assertLess(profiles[3].peak_mw, profiles[0].peak_mw)
+        self.assertLess(profiles[4].peak_mw, profiles[3].peak_mw)
+
+    def test_analytical_rebound_matches_monte_carlo_uniform_offsets(self):
+        # Cross-check the exact formula against 20,000 random uniform restart delays.
+        baseline, shed, w, payback, amb_frac = 30.0, 18.0, 60, 45, 0.80
+        prof = tech.simulate_rebound_profile(
+            baseline, shed, stagger_window_min=w, event_minutes=120,
+            recovery_minutes=120, payback_duration_min=payback, ambient_return_fraction=amb_frac,
+        )
+        rng = np.random.default_rng(123)
+        offsets = rng.uniform(0.0, float(w), size=20000)
+        unpaused = baseline - shed
+        post_elapsed = np.arange(0, 121, dtype=float)[:, None]
+        mc_amb = (post_elapsed >= offsets[None, :]).mean(axis=1)
+        mc_pay = ((post_elapsed >= offsets[None, :]) & (post_elapsed < offsets[None, :] + payback)).mean(axis=1)
+        mc_load = unpaused + (amb_frac * shed) * mc_amb + shed * mc_pay
+
+        analytical_post = prof.load_mw[prof.minutes >= 120]
+        max_err = float(np.max(np.abs(analytical_post - mc_load)))
+        self.assertLess(max_err, 0.35)  # well under ~1% of peak load
+
+    def test_tariff_cliff_stagger_reduces_ramp_and_caps_peak(self):
+        p0 = tech.simulate_tariff_cliff_profile(scheduled_ev_mw=100.0, stagger_window_min=0, charge_duration_min=90)
+        p10 = tech.simulate_tariff_cliff_profile(scheduled_ev_mw=100.0, stagger_window_min=10, charge_duration_min=90)
+        p120 = tech.simulate_tariff_cliff_profile(scheduled_ev_mw=100.0, stagger_window_min=120, charge_duration_min=90)
+        self.assertAlmostEqual(p0.max_ramp_mw_per_min, 100.0)
+        self.assertAlmostEqual(p10.max_ramp_mw_per_min, 10.0)
+        self.assertAlmostEqual(p10.peak_mw, 100.0)
+        self.assertAlmostEqual(p120.peak_mw, 75.0)  # 90 / 120 of scheduled load active at once
+        self.assertLess(p120.max_ramp_mw_per_min, p10.max_ramp_mw_per_min)
+
+    def test_rebound_rejects_invalid_inputs(self):
+        with self.assertRaises(ValueError):
+            tech.simulate_rebound_profile(baseline_ev_mw=10.0, shed_mw=15.0)
+        with self.assertRaises(ValueError):
+            tech.simulate_rebound_profile(baseline_ev_mw=10.0, shed_mw=5.0, stagger_window_min=-1)
+        with self.assertRaises(ValueError):
+            tech.simulate_tariff_cliff_profile(scheduled_ev_mw=-5.0, stagger_window_min=10)
 
 
 if __name__ == "__main__":

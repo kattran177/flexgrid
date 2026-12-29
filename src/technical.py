@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """
-technical.py: technical reliability layer for Firm Flex (T23, Step A).
+technical.py: technical reliability layer for Firm Flex (T23, Steps A and B).
 
-This module adjusts behavioural delivered MW from `simulate.py` for:
+This module adjusts behavioural delivered MW from `simulate.py` and models
+post-event recovery across three parts:
   1. Independent device faults: chargers that are offline, miss a command, or
      only deliver part of the requested power.
   2. Common-cause failures (CCF): single outages that disable a whole group of
      devices at once (for example a vendor cloud outage or a wider telecom
      disruption), softened by local fail-safe schedule retention.
+  3. Rebound peak and ramp rates: 1-minute load trajectories after a peak-pause
+     event (and at a cheap tariff boundary), comparing immediate restart (W = 0)
+     against uniform randomised restart offsets over a window W.
 
 Every default parameter below is a placeholder assumption until verified
 evidence from T16 is added to `params.csv`. Placeholders are tracked in
@@ -59,6 +63,7 @@ TECH_DEFAULTS: dict[str, tuple[float, float, float, str, str]] = {
 
 REGIMES = ("none", "baseline", "design_rules")
 CASES = ("low", "central", "high")
+DEFAULT_STAGGER_WINDOWS: tuple[int, ...] = (0, 10, 30, 60, 120)
 
 
 @dataclass(frozen=True)
@@ -298,11 +303,164 @@ def compare_regimes(
     return results
 
 
+@dataclass
+class ReboundProfile:
+    """1-minute EV fleet load and ramp trajectory for a given restart window W."""
+    stagger_window_min: int
+    minutes: np.ndarray
+    load_mw: np.ndarray
+    ramp_mw_per_min: np.ndarray
+    reference_mw: float
+    peak_mw: float
+    overshoot_mw: float
+    overshoot_pct: float
+    max_ramp_mw_per_min: float
+    max_ramp_mw_per_10min: float
+
+    def summary(self) -> dict:
+        return {
+            "stagger_window_min": self.stagger_window_min,
+            "reference_mw": round(self.reference_mw, 3),
+            "peak_mw": round(self.peak_mw, 3),
+            "overshoot_mw": round(self.overshoot_mw, 3),
+            "overshoot_pct": round(self.overshoot_pct, 2),
+            "max_ramp_mw_per_min": round(self.max_ramp_mw_per_min, 3),
+            "max_ramp_mw_per_10min": round(self.max_ramp_mw_per_10min, 3),
+        }
+
+
+def _uniform_step_fraction(elapsed: np.ndarray, window_min: int) -> np.ndarray:
+    """Share of held-back ambient load resumed by `elapsed` min under U[0, window_min]."""
+    if window_min <= 0:
+        return np.where(elapsed >= 0.0, 1.0, 0.0)
+    return np.clip(elapsed / float(window_min), 0.0, 1.0)
+
+
+def _uniform_active_fraction(elapsed: np.ndarray, window_min: int, run_min: int) -> np.ndarray:
+    """Share of deferred chargers active at `elapsed` min when starts are U[0, window_min]."""
+    if window_min <= 0:
+        return np.where((elapsed >= 0.0) & (elapsed < float(run_min)), 1.0, 0.0)
+    lo = np.maximum(0.0, elapsed - float(run_min))
+    hi = np.minimum(float(window_min), np.maximum(0.0, elapsed))
+    return np.maximum(0.0, hi - lo) / float(window_min)
+
+
+def _build_rebound_profile(
+    minutes: np.ndarray,
+    load_mw: np.ndarray,
+    reference_mw: float,
+    stagger_window_min: int,
+) -> ReboundProfile:
+    ramps = np.zeros_like(load_mw, dtype=float)
+    ramps[1:] = np.diff(load_mw)
+    # Rolling 10-minute net rise (useful alongside 1-minute step ramps).
+    idx_prev = np.maximum(0, np.arange(load_mw.size) - 10)
+    ramps_10 = load_mw - load_mw[idx_prev]
+
+    peak = float(load_mw.max())
+    overshoot = max(0.0, peak - reference_mw)
+    overshoot_pct = (100.0 * overshoot / reference_mw) if reference_mw > 0.0 else 0.0
+    return ReboundProfile(
+        stagger_window_min=int(stagger_window_min),
+        minutes=minutes,
+        load_mw=load_mw,
+        ramp_mw_per_min=ramps,
+        reference_mw=float(reference_mw),
+        peak_mw=peak,
+        overshoot_mw=overshoot,
+        overshoot_pct=overshoot_pct,
+        max_ramp_mw_per_min=float(ramps.max()),
+        max_ramp_mw_per_10min=float(ramps_10.max()),
+    )
+
+
+def simulate_rebound_profile(
+    baseline_ev_mw: float,
+    shed_mw: float,
+    stagger_window_min: int = 0,
+    pre_minutes: int = 30,
+    event_minutes: int = 120,
+    recovery_minutes: int = 180,
+    payback_duration_min: int = 45,
+    ambient_return_fraction: float = 0.80,
+) -> ReboundProfile:
+    """
+    Model a 1-minute aggregate EV load curve before, during, and after a peak pause.
+
+    Before minute 0, load sits at `baseline_ev_mw`. During [0, event_minutes),
+    `shed_mw` is paused. At `event_minutes`, both held-back ambient load
+    (`ambient_return_fraction * shed_mw`) and deferred payback load (`shed_mw`,
+    lasting `payback_duration_min`) restart with uniform random offsets across
+    [0, stagger_window_min].
+
+    Windows 0 < W <= payback_duration_min reduce 1-minute ramp rates proportionally
+    to W (for example W = 10 min cuts MW/min by 10x), while windows
+    W > payback_duration_min also lower the secondary rebound peak MW.
+    """
+    if baseline_ev_mw < 0.0 or shed_mw < 0.0:
+        raise ValueError("baseline_ev_mw and shed_mw must be non-negative")
+    if shed_mw > baseline_ev_mw + 1e-9:
+        raise ValueError(f"shed_mw ({shed_mw}) cannot exceed baseline_ev_mw ({baseline_ev_mw})")
+    if stagger_window_min < 0:
+        raise ValueError("stagger_window_min must be >= 0")
+    if event_minutes <= 0 or payback_duration_min <= 0 or recovery_minutes <= 0 or pre_minutes < 0:
+        raise ValueError("event_minutes, payback_duration_min, and recovery_minutes must be > 0 (pre_minutes >= 0)")
+    _check_prob("ambient_return_fraction", ambient_return_fraction)
+
+    minutes = np.arange(-pre_minutes, event_minutes + recovery_minutes + 1, dtype=int)
+    unpaused_mw = max(0.0, baseline_ev_mw - shed_mw)
+    returning_ambient_mw = ambient_return_fraction * shed_mw
+
+    load = np.full(minutes.size, baseline_ev_mw, dtype=float)
+    in_event = (minutes >= 0) & (minutes < event_minutes)
+    after_event = minutes >= event_minutes
+    load[in_event] = unpaused_mw
+
+    elapsed = (minutes[after_event] - event_minutes).astype(float)
+    amb_frac = _uniform_step_fraction(elapsed, stagger_window_min)
+    pay_frac = _uniform_active_fraction(elapsed, stagger_window_min, payback_duration_min)
+    load[after_event] = unpaused_mw + returning_ambient_mw * amb_frac + shed_mw * pay_frac
+
+    return _build_rebound_profile(minutes, load, reference_mw=baseline_ev_mw, stagger_window_min=stagger_window_min)
+
+
+def simulate_tariff_cliff_profile(
+    scheduled_ev_mw: float,
+    stagger_window_min: int = 0,
+    pre_minutes: int = 15,
+    post_minutes: int = 180,
+    charge_duration_min: int = 90,
+) -> ReboundProfile:
+    """Model a 1-minute start ramp when EVs switch on together at a cheap tariff boundary."""
+    if scheduled_ev_mw < 0.0:
+        raise ValueError("scheduled_ev_mw must be non-negative")
+    if stagger_window_min < 0:
+        raise ValueError("stagger_window_min must be >= 0")
+    if charge_duration_min <= 0 or post_minutes <= 0 or pre_minutes < 0:
+        raise ValueError("charge_duration_min and post_minutes must be > 0 (pre_minutes >= 0)")
+
+    minutes = np.arange(-pre_minutes, post_minutes + 1, dtype=int)
+    elapsed = minutes.astype(float)
+    load = scheduled_ev_mw * _uniform_active_fraction(elapsed, stagger_window_min, charge_duration_min)
+    return _build_rebound_profile(minutes, load, reference_mw=scheduled_ev_mw, stagger_window_min=stagger_window_min)
+
+
+def compare_rebound_windows(
+    baseline_ev_mw: float,
+    shed_mw: float,
+    windows: Sequence[int] = DEFAULT_STAGGER_WINDOWS,
+    **kw,
+) -> list[ReboundProfile]:
+    """Run `simulate_rebound_profile` across a sequence of stagger windows W (minutes)."""
+    return [simulate_rebound_profile(baseline_ev_mw, shed_mw, stagger_window_min=w, **kw) for w in windows]
+
+
 if __name__ == "__main__":
     # Quick standalone check on synthetic data (not report findings).
     demo_rng = np.random.default_rng(42)
     demo_delivered = np.clip(demo_rng.normal(loc=20.0, scale=4.0, size=10000), 0.0, 70.0)
-    print("PLACEHOLDER TECHNICAL DEFAULTS (Step A check - not report findings)")
+    print("PLACEHOLDER TECHNICAL DEFAULTS (Steps A + B check - not report findings)")
+    print("\n1. Fault and common-cause failure presets:")
     print(f"{'regime':<14}{'P90 MW':>9}{'t mean':>9}{'t P90':>9}{'HHI':>8}{'outage %':>10}{'P90 drop':>10}")
     for res in compare_regimes(demo_delivered, headline_mw=70.0, seed=1001):
         s = res.summary
@@ -310,4 +468,12 @@ if __name__ == "__main__":
             f"{res.regime:<14}{s['dependable_p90_mw']:>9.3f}{s['tech_factor_mean']:>9.3f}"
             f"{s['tech_factor_p90']:>9.3f}{s['hhi']:>8.3f}"
             f"{100.0 * s['outage_event_rate']:>9.1f}%{s['p90_drop_from_tech_pct']:>9.1f}%"
+        )
+
+    print("\n2. Post-event 1-minute rebound (baseline = 30 MW, shed = 18 MW, payback = 45 min):")
+    print(f"{'W (min)':>8}{'peak MW':>10}{'overshoot':>11}{'overshoot %':>13}{'MW/min':>10}{'MW/10min':>10}")
+    for prof in compare_rebound_windows(baseline_ev_mw=30.0, shed_mw=18.0):
+        print(
+            f"{prof.stagger_window_min:>8d}{prof.peak_mw:>10.2f}{prof.overshoot_mw:>11.2f}"
+            f"{prof.overshoot_pct:>12.1f}%{prof.max_ramp_mw_per_min:>10.2f}{prof.max_ramp_mw_per_10min:>10.2f}"
         )
