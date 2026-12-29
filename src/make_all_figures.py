@@ -12,10 +12,13 @@ Figures produced (default ./figures):
     fig4_tornado.png         top drivers (from sensitivity.tornado)
     fig5_value.png           dependable MW -> share of peak, share of dispatch-down, CO2 per event
     fig6_inclusion.png       inclusion: eligible share by scenario + population shares
+    fig7_technical_ccf.png   effect of independent faults, cloud CCF, and fail-safe design rules
+    fig8_rebound_stagger.png post-event 1-minute rebound peak and ramp rate across restart windows W
 
 Tables written alongside (./figures/tables):
     portfolio_sweep.csv, scenario_compare.csv, inclusion.csv,
-    peak_value.csv, surplus_value.csv, co2_value.csv, sensitivity.csv
+    peak_value.csv, surplus_value.csv, co2_value.csv, sensitivity.csv,
+    technical_ccf.csv, technical_rebound_summary.csv, technical_rebound_timeseries.csv
 
 USAGE
     python make_all_figures.py --params params.csv
@@ -32,6 +35,7 @@ import numpy as np
 from params import load_params
 from simulate import EVENTS, SCENARIOS, run_scenario, tornado
 from scenarios import portfolio_sweep, scenario_compare, inclusion_metrics, SWEEP_NS
+from technical import DEFAULT_STAGGER_WINDOWS, REGIMES, compare_rebound_windows
 from value import SURPLUS_EVENTS, peak_value, surplus_value, co2_value
 
 SEED = 1
@@ -103,6 +107,54 @@ def main(argv=None) -> int:
     _write(peak_rows, tables / "peak_value.csv")
     _write(surplus_rows, tables / "surplus_value.csv")
     _write(co2_rows, tables / "co2_value.csv")
+
+    # technical layer (T23): faults + CCF across regimes, plus 1-minute rebound across W
+    tech_ccf_rows: list[dict] = []
+    for event in EVENTS:
+        base_p90 = res[event]["dependable_p90_mw"]
+        for regime in REGIMES:
+            tr = run_scenario(ps, args.focus, event, N=N0, technical=regime, **kw)
+            s = tr.summary
+            tr_res = tr.tech_result
+            p90_drop = (100.0 * (base_p90 - s["dependable_p90_mw"]) / base_p90) if base_p90 > 0 else 0.0
+            tech_ccf_rows.append({
+                "scenario": args.focus,
+                "event": event,
+                "regime": regime,
+                "N": N0,
+                "expected_mw": round(s["expected_mw"], 4),
+                "dependable_p90_mw": round(s["dependable_p90_mw"], 4),
+                "reliability_ratio": round(s["reliability_ratio"], 5),
+                "firmness": round(s["firmness"], 5),
+                "tech_factor_mean": round(tr_res.summary["tech_factor_mean"], 4) if tr_res else 1.0,
+                "tech_factor_p90": round(tr_res.summary["tech_factor_p90"], 4) if tr_res else 1.0,
+                "hhi": round(tr_res.hhi, 4) if tr_res else 0.0,
+                "outage_event_rate": round(tr_res.outage_event_rate, 4) if tr_res else 0.0,
+                "p90_drop_from_behav_pct": round(p90_drop, 2),
+            })
+    _write(tech_ccf_rows, tables / "technical_ccf.csv")
+
+    # Anchor the peak rebound curve on the focus scenario's peak EV load and expected shed.
+    elig_key = SCENARIOS[args.focus]["elig"]
+    baseline_peak_ev_mw = N0 * ps.get(elig_key) * ps.get("S_peak") * ps.get("P_kW") / 1000.0
+    shed_peak_mw = min(res["peak"]["expected_mw"], baseline_peak_ev_mw)
+    rebound_profiles = compare_rebound_windows(
+        baseline_ev_mw=baseline_peak_ev_mw,
+        shed_mw=shed_peak_mw,
+        windows=DEFAULT_STAGGER_WINDOWS,
+    )
+    rebound_summary_rows = [
+        {"scenario": args.focus, "N": N0, "shed_mw": round(shed_peak_mw, 3), **p.summary()}
+        for p in rebound_profiles
+    ]
+    rebound_ts_rows: list[dict] = []
+    for i, minute in enumerate(rebound_profiles[0].minutes):
+        row = {"minute_from_event_start": int(minute)}
+        for p in rebound_profiles:
+            row[f"load_mw_W{p.stagger_window_min}"] = round(float(p.load_mw[i]), 4)
+        rebound_ts_rows.append(row)
+    _write(rebound_summary_rows, tables / "technical_rebound_summary.csv")
+    _write(rebound_ts_rows, tables / "technical_rebound_timeseries.csv")
 
     # --- figures ---
     try:
@@ -235,6 +287,70 @@ def main(argv=None) -> int:
     ax.set_title("Inclusion: share with a route to participate")
     fig.tight_layout()
     fig.savefig(out / "fig6_inclusion.png", dpi=150)
+    plt.close(fig)
+
+    # fig7: technical layer (effect of independent faults, cloud CCF, and fail-safe rules)
+    n_ev = len(EVENTS)
+    fig, axes = plt.subplots(1, n_ev, figsize=(5.2 * n_ev, 4.0))
+    colours = {"none": "#4c78a8", "baseline": "#e45756", "design_rules": "#54a24b"}
+    for ax, event in zip(np.atleast_1d(axes), EVENTS):
+        sub = [r for r in tech_ccf_rows if r["event"] == event]
+        bars = ax.bar(
+            [r["regime"] for r in sub],
+            [r["dependable_p90_mw"] for r in sub],
+            color=[colours[r["regime"]] for r in sub],
+        )
+        top_mw = max(r["dependable_p90_mw"] for r in sub)
+        for bar, r in zip(bars, sub):
+            label = f"{r['dependable_p90_mw']:.2f} MW"
+            if r["regime"] != "none":
+                label += f"\n(-{r['p90_drop_from_behav_pct']:.1f}%)"
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + max(top_mw * 0.03, 0.02),
+                label, ha="center", va="bottom", fontsize=8,
+            )
+        ax.set_ylim(0, max(top_mw * 1.32, 0.1))
+        ax.set_title(f"{event}, scenario {args.focus}")
+        ax.set_ylabel("dependable P90 (MW)")
+    fig.suptitle(f"Technical layer (T23 placeholder defaults): CCF vs fail-safe design rules, N={N0:,}")
+    fig.tight_layout()
+    fig.savefig(out / "fig7_technical_ccf.png", dpi=150)
+    plt.close(fig)
+
+    # fig8: 1-minute rebound peak and ramp rate with staggered restarts
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.2))
+    for p in rebound_profiles:
+        axes[0].plot(
+            p.minutes, p.load_mw,
+            label=f"W = {p.stagger_window_min} min (peak {p.peak_mw:.2f} MW)",
+        )
+    axes[0].axvline(0, color="grey", ls=":", lw=1)
+    axes[0].axvline(120, color="grey", ls="--", lw=1)
+    axes[0].set_xlabel("minutes from peak pause start (0 = pause, 120 = release)")
+    axes[0].set_ylabel("aggregate EV load (MW)")
+    axes[0].set_title(f"Post-event EV rebound profile (scenario {args.focus}, N={N0:,})")
+    axes[0].legend(fontsize=8)
+    axes[0].grid(alpha=0.25)
+
+    w_labels = [f"{p.stagger_window_min} min" for p in rebound_profiles]
+    ramps = [p.max_ramp_mw_per_min for p in rebound_profiles]
+    bars = axes[1].bar(w_labels, ramps, color="#f58518")
+    top_ramp = max(ramps) if ramps else 1.0
+    for bar, val in zip(bars, ramps):
+        axes[1].text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height() + top_ramp * 0.03,
+            f"{val:.2f}", ha="center", va="bottom", fontsize=8,
+        )
+    axes[1].set_ylim(0, max(top_ramp * 1.25, 0.1))
+    axes[1].set_xlabel("randomised restart window W")
+    axes[1].set_ylabel("max 1-minute ramp rate (MW/min)")
+    axes[1].set_title("Peak 1-minute ramp rate across restart windows")
+    axes[1].grid(axis="y", alpha=0.25)
+    fig.suptitle("Technical layer (T23): rebound peak and ramp rate with staggered restarts")
+    fig.tight_layout()
+    fig.savefig(out / "fig8_rebound_stagger.png", dpi=150)
     plt.close(fig)
 
     print(f"Figures written to {out}/; tables to {tables}/")

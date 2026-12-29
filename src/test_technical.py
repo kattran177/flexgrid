@@ -1,5 +1,5 @@
 """
-Offline unit and sanity tests for src/technical.py (T23, Steps A and B).
+Offline unit, sanity, and integration tests for src/technical.py (T23, Steps A, B, and C).
 
 Run from repo root:
     .venv/bin/python -m unittest discover -s src -p "test_*.py" -v
@@ -11,8 +11,12 @@ from pathlib import Path
 
 import numpy as np
 
+import make_all_figures
 import params
+import simulate
 import technical as tech
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class TechnicalFaultTests(unittest.TestCase):
@@ -168,6 +172,63 @@ class TechnicalReboundTests(unittest.TestCase):
             tech.simulate_rebound_profile(baseline_ev_mw=10.0, shed_mw=5.0, stagger_window_min=-1)
         with self.assertRaises(ValueError):
             tech.simulate_tariff_cliff_profile(scheduled_ev_mw=-5.0, stagger_window_min=10)
+
+
+class TechnicalIntegrationTests(unittest.TestCase):
+    def test_simulate_default_matches_none_and_preserves_v0_behaviour(self):
+        ps = params.load_params(REPO_ROOT / "params.csv")
+        r_default = simulate.run_scenario(ps, "B", "peak", portfolios=40, events=20, seed=11)
+        r_none = simulate.run_scenario(ps, "B", "peak", portfolios=40, events=20, seed=11, technical="none")
+        np.testing.assert_array_equal(r_default.delivered_mw, r_none.delivered_mw)
+        self.assertEqual(r_default.summary, r_none.summary)
+        self.assertIsNone(r_default.tech_result)
+        self.assertIsNone(r_none.tech_result)
+
+    def test_simulate_technical_regimes_with_real_params_csv(self):
+        ps = params.load_params(REPO_ROOT / "params.csv")
+        kw = dict(portfolios=100, events=30, seed=17)
+        r_behav = simulate.run_scenario(ps, "B", "surplus_overnight", **kw)
+        r_base = simulate.run_scenario(ps, "B", "surplus_overnight", technical="baseline", **kw)
+        r_rules = simulate.run_scenario(ps, "B", "surplus_overnight", technical="design_rules", **kw)
+        r_base_repeat = simulate.run_scenario(ps, "B", "surplus_overnight", technical="baseline", **kw)
+
+        np.testing.assert_array_equal(r_base.delivered_mw, r_base_repeat.delivered_mw)
+        self.assertIsNotNone(r_base.tech_result)
+        self.assertIsNotNone(r_rules.tech_result)
+        self.assertLess(r_base.summary["dependable_p90_mw"], r_behav.summary["dependable_p90_mw"])
+        self.assertGreater(r_rules.summary["dependable_p90_mw"], r_base.summary["dependable_p90_mw"])
+        self.assertEqual(set(r_base.summary), set(r_behav.summary))
+
+    def test_make_all_figures_writes_technical_tables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "figs"
+            rc = make_all_figures.main([
+                "--params", str(REPO_ROOT / "params.csv"),
+                "--windows", str(REPO_ROOT / "src" / "data" / "processed" / "event_windows.csv"),
+                "--out", str(out_dir),
+            ])
+            self.assertEqual(rc, 0)
+            tables = out_dir / "tables"
+            for name in (
+                "portfolio_sweep.csv",
+                "scenario_compare.csv",
+                "inclusion.csv",
+                "peak_value.csv",
+                "surplus_value.csv",
+                "co2_value.csv",
+                "sensitivity.csv",
+                "technical_ccf.csv",
+                "technical_rebound_summary.csv",
+                "technical_rebound_timeseries.csv",
+            ):
+                self.assertTrue((tables / name).exists(), name)
+            with (tables / "technical_ccf.csv").open(newline="", encoding="utf-8") as fh:
+                ccf_rows = list(csv.DictReader(fh))
+            # 3 events x 3 regimes = 9 rows
+            self.assertEqual(len(ccf_rows), 9)
+            with (tables / "technical_rebound_summary.csv").open(newline="", encoding="utf-8") as fh:
+                reb_rows = list(csv.DictReader(fh))
+            self.assertEqual(len(reb_rows), len(tech.DEFAULT_STAGGER_WINDOWS))
 
 
 if __name__ == "__main__":
