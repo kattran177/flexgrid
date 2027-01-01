@@ -35,7 +35,12 @@ import numpy as np
 from params import load_params
 from simulate import EVENTS, SCENARIOS, run_scenario, tornado
 from scenarios import portfolio_sweep, scenario_compare, inclusion_metrics, SWEEP_NS
-from technical import DEFAULT_STAGGER_WINDOWS, REGIMES, compare_rebound_windows
+from technical import (
+    DEFAULT_STAGGER_WINDOWS,
+    REGIMES,
+    compare_rebound_windows,
+    rebound_params_from_params,
+)
 from value import SURPLUS_EVENTS, peak_value, surplus_value, co2_value
 
 SEED = 1
@@ -59,16 +64,26 @@ def main(argv=None) -> int:
     ap.add_argument("--windows", default=None)
     ap.add_argument("--out", default="figures")
     ap.add_argument("--focus", default="B", choices=list(SCENARIOS))
+    ap.add_argument(
+        "--technical",
+        default="none",
+        choices=list(REGIMES),
+        help="technical reliability regime for core figures (T23); default 'none' keeps behavioural headline unchanged",
+    )
     args = ap.parse_args(argv)
 
     ps = load_params(args.params)
     out = Path(args.out)
     tables = out / "tables"
     tables.mkdir(parents=True, exist_ok=True)
-    kw = dict(portfolios=PORTFOLIOS, events=EVENTS_N, seed=SEED, windows=args.windows)
+    tech_arg = None if args.technical == "none" else args.technical
+    base_kw = dict(portfolios=PORTFOLIOS, events=EVENTS_N, seed=SEED, windows=args.windows)
+    kw = dict(**base_kw, technical=tech_arg)
 
     print("=" * 78)
     print("T30 make_all_figures: v0 PLACEHOLDER-GRADE until the register is verified")
+    if tech_arg is not None:
+        print(f"Technical reliability layer enabled on core figures: regime = {tech_arg} (T23)")
     print("=" * 78)
 
     N0 = int(round(ps.get("N")))
@@ -110,12 +125,18 @@ def main(argv=None) -> int:
 
     # technical layer (T23): faults + CCF across regimes, plus 1-minute rebound across W
     tech_ccf_rows: list[dict] = []
+    behav_peak_expected_mw = res["peak"]["expected_mw"]
     for event in EVENTS:
-        base_p90 = res[event]["dependable_p90_mw"]
+        # Always anchor D_factor and P90 drop against the behavioural-only ('none') run.
+        behav_run = run_scenario(ps, args.focus, event, N=N0, technical="none", **base_kw)
+        base_p90 = behav_run.summary["dependable_p90_mw"]
+        if event == "peak":
+            behav_peak_expected_mw = behav_run.summary["expected_mw"]
         for regime in REGIMES:
-            tr = run_scenario(ps, args.focus, event, N=N0, technical=regime, **kw)
+            tr = behav_run if regime == "none" else run_scenario(ps, args.focus, event, N=N0, technical=regime, **base_kw)
             s = tr.summary
             tr_res = tr.tech_result
+            d_factor = (s["dependable_p90_mw"] / base_p90) if base_p90 > 0 else 1.0
             p90_drop = (100.0 * (base_p90 - s["dependable_p90_mw"]) / base_p90) if base_p90 > 0 else 0.0
             tech_ccf_rows.append({
                 "scenario": args.focus,
@@ -124,6 +145,7 @@ def main(argv=None) -> int:
                 "N": N0,
                 "expected_mw": round(s["expected_mw"], 4),
                 "dependable_p90_mw": round(s["dependable_p90_mw"], 4),
+                "D_factor": round(d_factor, 4),
                 "reliability_ratio": round(s["reliability_ratio"], 5),
                 "firmness": round(s["firmness"], 5),
                 "tech_factor_mean": round(tr_res.summary["tech_factor_mean"], 4) if tr_res else 1.0,
@@ -137,11 +159,14 @@ def main(argv=None) -> int:
     # Anchor the peak rebound curve on the focus scenario's peak EV load and expected shed.
     elig_key = SCENARIOS[args.focus]["elig"]
     baseline_peak_ev_mw = N0 * ps.get(elig_key) * ps.get("S_peak") * ps.get("P_kW") / 1000.0
-    shed_peak_mw = min(res["peak"]["expected_mw"], baseline_peak_ev_mw)
+    shed_peak_mw = min(behav_peak_expected_mw, baseline_peak_ev_mw)
+    reb_params = rebound_params_from_params(ps)
     rebound_profiles = compare_rebound_windows(
         baseline_ev_mw=baseline_peak_ev_mw,
         shed_mw=shed_peak_mw,
         windows=DEFAULT_STAGGER_WINDOWS,
+        payback_duration_min=int(reb_params["payback_duration_min"]),
+        ambient_return_fraction=float(reb_params["ambient_return_fraction"]),
     )
     rebound_summary_rows = [
         {"scenario": args.focus, "N": N0, "shed_mw": round(shed_peak_mw, 3), **p.summary()}

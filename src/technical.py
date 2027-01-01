@@ -61,6 +61,17 @@ TECH_DEFAULTS: dict[str, tuple[float, float, float, str, str]] = {
     ),
 }
 
+REBOUND_DEFAULTS: dict[str, tuple[float, float, float, str, str]] = {
+    "payback_duration_min": (
+        30.0, 45.0, 60.0, "minutes",
+        "duration over which paused EVs draw catch-up energy after release (placeholder)",
+    ),
+    "ambient_return_fraction": (
+        0.60, 0.80, 1.00, "share",
+        "share of held-back ambient charging demand resuming after peak pause (placeholder)",
+    ),
+}
+
 REGIMES = ("none", "baseline", "design_rules")
 CASES = ("low", "central", "high")
 DEFAULT_STAGGER_WINDOWS: tuple[int, ...] = (0, 10, 30, 60, 120)
@@ -117,6 +128,38 @@ def _lookup_param(ps, pid: str, case: str, overrides: dict | None, defaults_used
     idx = CASES.index(case)
     defaults_used.append(pid)
     return float(TECH_DEFAULTS[pid][idx])
+
+
+def technical_params_used(regime: str) -> tuple[str, ...]:
+    """Return the parameter IDs consumed by a technical fault/CCF regime."""
+    if regime not in REGIMES:
+        raise ValueError(f"Unknown regime {regime!r}; choose from {REGIMES}")
+    if regime == "none":
+        return ()
+    failsafe_key = "local_failsafe_base" if regime == "baseline" else "local_failsafe_rule"
+    return (
+        "p_online",
+        "partial_delivery",
+        "p_cloud_outage",
+        "p_telecom_outage",
+        "telecom_affected_share",
+        failsafe_key,
+    )
+
+
+def rebound_params_from_params(ps=None, case: str = "central") -> dict[str, float]:
+    """Read rebound parameters from ParamSet if present, otherwise REBOUND_DEFAULTS."""
+    if case not in CASES:
+        raise ValueError(f"Unknown case {case!r}; choose from {CASES}")
+    idx = CASES.index(case)
+    out: dict[str, float] = {}
+    for pid, vals in REBOUND_DEFAULTS.items():
+        if ps is not None and pid.lower() in getattr(ps, "params", {}):
+            out[pid] = float(ps.get(pid, case))
+        else:
+            out[pid] = float(vals[idx])
+    out["payback_duration_min"] = int(round(out["payback_duration_min"]))
+    return out
 
 
 def config_from_params(

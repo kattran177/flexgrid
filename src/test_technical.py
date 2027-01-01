@@ -13,6 +13,7 @@ import numpy as np
 
 import make_all_figures
 import params
+import run_v0
 import simulate
 import technical as tech
 
@@ -226,9 +227,78 @@ class TechnicalIntegrationTests(unittest.TestCase):
                 ccf_rows = list(csv.DictReader(fh))
             # 3 events x 3 regimes = 9 rows
             self.assertEqual(len(ccf_rows), 9)
+            by_key = {(r["event"], r["regime"]): float(r["D_factor"]) for r in ccf_rows}
+            for ev in simulate.EVENTS:
+                self.assertAlmostEqual(by_key[(ev, "none")], 1.0, places=4)
+                self.assertLess(by_key[(ev, "baseline")], 1.0)
+                self.assertGreater(by_key[(ev, "design_rules")], by_key[(ev, "baseline")])
             with (tables / "technical_rebound_summary.csv").open(newline="", encoding="utf-8") as fh:
                 reb_rows = list(csv.DictReader(fh))
             self.assertEqual(len(reb_rows), len(tech.DEFAULT_STAGGER_WINDOWS))
+
+    def test_params_csv_supplies_all_technical_rows_without_changing_behavioural_evidence(self):
+        ps = params.load_params(REPO_ROOT / "params.csv")
+        for reg in ("baseline", "design_rules"):
+            cfg = tech.config_from_params(ps=ps, regime=reg, case="central")
+            self.assertEqual(cfg.defaults_used, (), f"unexpected fallback defaults for {reg}")
+
+        # Behavioural evidence count must stay unchanged when --technical is 'none'.
+        v, u, a, d = run_v0.evidence_summary(
+            ps, ["A", "B", "B_manual", "C"],
+            windows=str(REPO_ROOT / "src" / "data" / "processed" / "event_windows.csv"),
+            technical="none",
+        )
+        self.assertEqual((len(v), len(u), len(a), len(d)), (8, 0, 11, 0))
+
+        # Enabling a technical regime adds its 6 technical parameters as Assumption, 0 defaults.
+        vt, ut, at, dt = run_v0.evidence_summary(
+            ps, ["A", "B", "B_manual", "C"],
+            windows=str(REPO_ROOT / "src" / "data" / "processed" / "event_windows.csv"),
+            technical="design_rules",
+        )
+        self.assertEqual((len(vt), len(ut), len(at), len(dt)), (8, 0, 17, 0))
+
+    def test_run_v0_cli_supports_technical_regimes(self):
+        win_path = str(REPO_ROOT / "src" / "data" / "processed" / "event_windows.csv")
+        p90_by_regime = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            for reg in tech.REGIMES:
+                out_dir = Path(tmp) / reg
+                rc = run_v0.main([
+                    "--params", str(REPO_ROOT / "params.csv"),
+                    "--windows", win_path,
+                    "--out", str(out_dir),
+                    "--scenarios", "B",
+                    "--Ns", "10000",
+                    "--portfolios", "60",
+                    "--events", "25",
+                    "--no-plots",
+                    "--technical", reg,
+                ])
+                self.assertEqual(rc, 0)
+                with (out_dir / "results_v0.csv").open(newline="", encoding="utf-8") as fh:
+                    rows = list(csv.DictReader(fh))
+                peak_corr = [r for r in rows if r["event"] == "peak" and r["responses"] == "correlated"][0]
+                p90_by_regime[reg] = float(peak_corr["dependable_p90_mw"])
+        self.assertLess(p90_by_regime["baseline"], p90_by_regime["none"])
+        self.assertGreater(p90_by_regime["design_rules"], p90_by_regime["baseline"])
+
+    def test_make_all_figures_technical_flag_keeps_d_factor_anchored_to_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "figs_base"
+            rc = make_all_figures.main([
+                "--params", str(REPO_ROOT / "params.csv"),
+                "--windows", str(REPO_ROOT / "src" / "data" / "processed" / "event_windows.csv"),
+                "--out", str(out_dir),
+                "--technical", "baseline",
+            ])
+            self.assertEqual(rc, 0)
+            with (out_dir / "tables" / "technical_ccf.csv").open(newline="", encoding="utf-8") as fh:
+                ccf_rows = list(csv.DictReader(fh))
+            by_key = {(r["event"], r["regime"]): float(r["D_factor"]) for r in ccf_rows}
+            for ev in simulate.EVENTS:
+                self.assertAlmostEqual(by_key[(ev, "none")], 1.0, places=4)
+                self.assertGreater(by_key[(ev, "design_rules")], by_key[(ev, "baseline")])
 
 
 if __name__ == "__main__":

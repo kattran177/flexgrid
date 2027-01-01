@@ -29,3 +29,12 @@ K_events,Events per season used to spread fatigue,Sensitivity,events,10,20,40,As
 elig_C,Share of EV owners with a feasible route in scenario C,Inclusion,share,0.9,0.95,1.0,Assumption,Share of EV owners with a feasible route in scenario C
 event_hours_peak,Duration of peak-reduction event,Event definition,hours,1.5,2.0,3.0,Assumption,Duration of peak-reduction event (replaced by T19 windows when --windows is supplied)
 event_hours_surplus,Duration of surplus-absorption event,Event definition,hours,2.0,3.0,6.0,Assumption,Duration of surplus-absorption event (replaced by T19 windows when --windows is supplied)
+p_online,Device online and command execution probability,Technical layer (faults),share,0.90,0.95,0.99,Assumption,Chance a device is online and executes a flexibility command (T16 placeholder)
+partial_delivery,Partial power delivery ratio,Technical layer (faults),ratio,0.88,0.96,1.00,Assumption,Average share of requested power delivered when a device responds (T16 placeholder)
+p_cloud_outage,Vendor cloud outage probability per event,Technical layer (CCF),share,0.01,0.03,0.08,Assumption,Per-event probability that a single vendor cloud backend fails (T16 placeholder)
+p_telecom_outage,Shared telecom outage probability per event,Technical layer (CCF),share,0.002,0.01,0.03,Assumption,Per-event probability of a wider shared telecom or network outage (T16 placeholder)
+telecom_affected_share,Share of fleet affected by shared telecom outage,Technical layer (CCF),share,0.15,0.30,0.50,Assumption,Share of connected devices impacted during a shared telecom outage (T16 placeholder)
+local_failsafe_base,Baseline local fail-safe schedule retention,Technical layer (CCF baseline),share,0.00,0.10,0.25,Assumption,Unmitigated baseline share of chargers retaining paused schedules offline (T16 placeholder)
+local_failsafe_rule,Design-rules local fail-safe schedule retention,Technical layer (CCF design_rules),share,0.70,0.85,0.95,Assumption,Mitigated share retaining local schedules offline under T37 fail-safe mandate (T16 placeholder)
+payback_duration_min,Post-event EV payback duration,Technical layer (rebound),minutes,30,45,60,Assumption,Duration over which paused EVs draw catch-up energy after release (T16 placeholder)
+ambient_return_fraction,Share of paused ambient EV load returning after release,Technical layer (rebound),share,0.60,0.80,1.00,Assumption,Share of held-back ambient charging demand resuming after peak pause (T16 placeholder)
