@@ -29,15 +29,18 @@ import numpy as np
 
 from params import load_params
 from simulate import EVENTS, SCENARIOS, params_used, run_scenario, tornado
+from technical import REGIMES, technical_params_used
 
 
-def evidence_summary(ps, scenario_list, windows=None):
+def evidence_summary(ps, scenario_list, windows=None, technical="none"):
     used = set()
     for s in scenario_list:
         for e in EVENTS:
             used.update(params_used(s, e))
     if windows is not None:
         used -= {"event_hours_peak", "event_hours_surplus"}
+    if technical and technical != "none":
+        used.update(technical_params_used(technical))
     verified = sorted(p for p in used if ps.is_verified(p) and p not in ps.defaults_used)
     defaults = sorted(set(ps.defaults_used) & used)
     # NEW: distinguish unchecked (source found, not read) from assumption (no source)
@@ -61,15 +64,25 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--no-plots", action="store_true")
     ap.add_argument("--windows", default=None, help="path to event_windows.csv from events.py (T19); default uses register placeholders")
+    ap.add_argument(
+        "--technical",
+        default="none",
+        choices=list(REGIMES),
+        help="technical reliability regime (T23); default 'none' keeps v0 behavioural output unchanged",
+    )
     args = ap.parse_args(argv)
 
     ps = load_params(args.params)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    kw = dict(portfolios=args.portfolios, events=args.events, seed=args.seed, windows=args.windows)
+    tech_arg = None if args.technical == "none" else args.technical
+    kw = dict(portfolios=args.portfolios, events=args.events, seed=args.seed,
+              windows=args.windows, technical=tech_arg)
 
     print("=" * 78)
     print("v0 MODEL: PLACEHOLDER-GRADE OUTPUT. Not for the report until parameters are verified.")
+    if tech_arg is not None:
+        print(f"Technical reliability layer enabled: regime = {tech_arg} (T23)")
     print("=" * 78)
 
     rows = []
@@ -107,7 +120,9 @@ def main(argv=None) -> int:
         w.writeheader()
         w.writerows(sens)
 
-    verified, unchecked, assumption, defaults = evidence_summary(ps, args.scenarios, windows=args.windows)
+    verified, unchecked, assumption, defaults = evidence_summary(
+        ps, args.scenarios, windows=args.windows, technical=args.technical
+    )
     print(f"\nParameters used: {len(verified)} verified, {len(unchecked)} source-found-unchecked, "
       f"{len(assumption)} assumption, {len(defaults)} CODE DEFAULTS")
     if unchecked:

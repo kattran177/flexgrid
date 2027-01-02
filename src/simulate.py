@@ -54,6 +54,7 @@ from pathlib import Path
 import numpy as np
 
 from params import ParamSet
+from technical import TechConfig, TechResult, apply_faults, config_from_params
 
 SCENARIOS = {
     "A": dict(elig="S_home", pP="pP_A", pR="pR_A", scale=None),
@@ -85,10 +86,30 @@ def params_used(scenario: str, event: str) -> list[str]:
     return ids
 
 
-def apply_technical(delivered_mw: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Hook for the technical layer (device faults, common-cause failure, rebound).
-    v0 returns delivered MW unchanged."""
-    return delivered_mw
+def apply_technical(
+    delivered_mw: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    headline_mw: float = 0.0,
+    responders: np.ndarray | None = None,
+    tech_cfg: TechConfig | None = None,
+    return_result: bool = False,
+):
+    """Hook for the technical layer (independent faults and common-cause failure).
+
+    When `tech_cfg` is None or uses regime 'none', returns delivered MW unchanged
+    so existing v0 runs stay identical.
+    """
+    if tech_cfg is None or tech_cfg.regime == "none":
+        return (delivered_mw, None) if return_result else delivered_mw
+    res = apply_faults(
+        delivered_mw,
+        headline_mw=headline_mw,
+        cfg=tech_cfg,
+        rng=rng,
+        responders=responders,
+    )
+    return (res.delivered_mw, res) if return_result else res.delivered_mw
 
 
 # --- T19: event-window loading -------------------------------------------------
@@ -146,6 +167,8 @@ class Result:
     # supplied; empty when the register placeholders were used. Kept out of the
     # summary dict so the CSV schema in run_v0.py is unchanged.
     window_draw: list[Window] | None = None
+    # T23: full technical-layer breakdown when run_scenario(..., technical=...) is enabled.
+    tech_result: TechResult | None = None
 
 
 def summarise(delivered: np.ndarray, headline: float) -> dict:
@@ -178,6 +201,7 @@ def run_scenario(
     seed: int = 1,
     fatigue: bool = True,
     windows: list[Window] | str | Path | None = None,
+    technical: str | TechConfig | None = None,
 ) -> Result:
     if scenario not in SCENARIOS:
         raise KeyError(f"Unknown scenario {scenario!r}; choose from {list(SCENARIOS)}")
@@ -247,8 +271,24 @@ def run_scenario(
     else:
         delivered = (responders * p_eff_kw_draw / 1000.0).ravel()
 
-    delivered = apply_technical(delivered, rng)
     headline = n_hh * P / 1000.0
+    if isinstance(technical, TechConfig):
+        tech_cfg = technical
+    elif isinstance(technical, str):
+        tech_cfg = config_from_params(ps=ps, regime=technical, case=case, overrides=overrides)
+    elif technical is None:
+        tech_cfg = None
+    else:
+        raise TypeError("technical must be None, a regime name, or a TechConfig instance")
+
+    delivered, tech_res = apply_technical(
+        delivered,
+        rng,
+        headline_mw=headline,
+        responders=responders.ravel(),
+        tech_cfg=tech_cfg,
+        return_result=True,
+    )
 
     # T19: record the drawn windows (flattened, one per simulated event) when in use.
     window_draw = None
@@ -256,7 +296,8 @@ def run_scenario(
         window_draw = [win_list[i] for i in idx.flat]
 
     return Result(scenario, event, n_hh, sig, delivered, headline, p_eff_kw,
-                  summarise(delivered, headline), window_draw=window_draw)
+                  summarise(delivered, headline), window_draw=window_draw,
+                  tech_result=tech_res)
 
 
 def expected_share(ps: ParamSet, scenario: str, event: str, case: str = "central",
